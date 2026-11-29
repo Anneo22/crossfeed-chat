@@ -44,7 +44,16 @@ async function handle(message, tab) {
       // Revoked while the watcher answered: the message is not passed on, and the watcher hears why.
       if (!(await allowed(message.prompt))) { await watcher('/studio/report', { id: message.id, outcome: 'failed', detail: 'the chat was revoked while Crossfeed took the message' }); return { ok: false, error: 'not_allowed' }; }
       await setInflight({ id: message.id, tab, prompt: message.prompt, sha256: claim.body.sha256, phase: 'claimed', at: Date.now() });
+      if (!(await allowed(message.prompt))) { await release({ id: message.id }, 'the chat was revoked while Crossfeed took the message'); return { ok: false, error: 'not_allowed' }; }
       return { ok: true, message: claim.body.message };
+    }
+    case 'precheck': {
+      // Before anything is written: still this tab's claim, still allowed, and the watcher sees the same conversation on Drive.
+      if (!mine || inflight.id !== message.id || inflight.phase !== 'claimed') return { ok: false, error: 'not_yours' };
+      if (!(await allowed(inflight.prompt))) return { ok: false, error: 'not_allowed' };
+      const checked = await watcher('/studio/verify', { id: inflight.id });
+      if (!checked.ok) return { ok: false, error: 'watcher_refused' };
+      return (await allowed(inflight.prompt)) ? { ok: true } : { ok: false, error: 'not_allowed' };
     }
     case 'permit': {
       // One permit per message, for the claiming tab only; the chat must be allowed before and after the watcher agrees.

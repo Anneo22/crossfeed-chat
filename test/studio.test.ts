@@ -229,7 +229,7 @@ test('review regressions: terminal top-level blocks only, real drafts, owner-iss
   const ledger = JSON.parse(fs.readFileSync(ledgerFile, 'utf8'));
   const turn = prompt.turns.at(-1)!;
   const { createHash } = await import('node:crypto');
-  ledger.sources['file:' + fs.realpathSync(f.file)] = { task: TASK, requests: { r1: { turn: createHash('sha256').update(JSON.stringify(prompt.turns.filter(item => item.index <= turn.index).map(item => [item.role, item.text]))).digest('hex'), message: '', at: 'x', state: 'claimed' } } };
+  ledger.sources['file:' + fs.realpathSync(f.file)] = { task: TASK, requests: { r1: { turn: createHash('sha256').update(JSON.stringify(prompt.turns.filter(item => item.index <= turn.index).map(item => [item.role, item.text, item.media ?? null]))).digest('hex'), message: '', at: 'x', state: 'claimed' } } };
   fs.writeFileSync(ledgerFile, JSON.stringify(ledger), { mode: 0o600 });
   const interrupted = await step(f);
   assert.equal(interrupted.summary.state, 'refused'); assert.match(interrupted.summary.error, /never finished/);

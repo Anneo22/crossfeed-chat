@@ -29,7 +29,9 @@ export type TickResult = 'waiting' | 'final' | 'paused' | 'limit';
 const same = (saved: string, sent: string) => saved === sent || saved.trimEnd() === sent.trimEnd();
 const sha = (text: string) => createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
 // Thoughts are already left out by parsePrompt, so re-saving or re-thinking an answer does not change it.
-const digest = (prompt: StudioPrompt, count = prompt.turns.length) => sha(JSON.stringify(prompt.turns.slice(0, count).map(turn => [turn.role, turn.text, turn.finishReason ?? null])));
+// Freshness only: is Drive still showing the conversation an offer answers? Never-twice is keyed by the message itself (`sent`).
+const digest = (prompt: StudioPrompt, count = prompt.turns.length) => sha(JSON.stringify(prompt.turns.slice(0, count).map(turn => [turn.role, turn.text, turn.finishReason ?? null, turn.media ?? null])));
+const SCHEMA = 2;
 
 export function extensionToken(directory: string) {
   privateDirectory(directory);
@@ -44,19 +46,25 @@ export function extensionToken(directory: string) {
 export class StudioWatch {
   declare options: Required<Omit<WatchOptions, 'task'>> & { task?: string }; declare ledger: StudioLedger; declare file: string;
   declare current: Continuation | null; declare lastVersion: string | null; declare turns: number; declare paused: string | null;
-  declare final: string | null; declare bench: Workbench | null; declare lastNote: string; declare handed: string[];
+  declare final: string | null; declare bench: Workbench | null; declare lastNote: string;
+  /** Digests of every message handed to the extension, seen delivered, or staged by hand: none is ever offered again. */
+  declare sent: string[];
+  /** Digests of messages this watcher prepared and offered but nobody took yet: the only results it may offer again. */
+  declare prepared: string[];
   constructor(options: WatchOptions) {
     this.options = { maxTurns: 40, claimTimeoutMs: 3 * 60_000, submitTimeoutMs: 15 * 60_000, settleMs: 15_000, now: Date.now, log: () => {}, ...options };
     this.ledger = new StudioLedger(options.directory);
     this.file = path.join(options.directory, `watch-${options.drive.id}.json`);
-    this.current = null; this.lastVersion = null; this.turns = 0; this.paused = null; this.final = null; this.bench = null; this.lastNote = ''; this.handed = [];
+    this.current = null; this.lastVersion = null; this.turns = 0; this.paused = null; this.final = null; this.bench = null; this.lastNote = ''; this.sent = []; this.prepared = [];
     try {
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (object(saved)) {
+        const strings = (value: unknown) => Array.isArray(value) ? value.filter((key: unknown): key is string => typeof key === 'string') : [];
         this.turns = Number(saved.turns) || 0;
-        this.handed = Array.isArray(saved.handed) ? saved.handed.filter((key: unknown) => typeof key === 'string') : [];
+        this.sent = strings(saved.sent); this.prepared = strings(saved.prepared);
         let current = saved.current as Continuation | null;
-        if (current && typeof current.identity !== 'string') current = { ...current, state: 'uncertain', detail: 'the watch state is from an older version; check the chat, then move it aside' };
+        // State from an earlier format cannot say what was already sent, so it is not trusted.
+        if (saved.schema !== SCHEMA) current = { ...(current ?? {}), state: 'uncertain', detail: `this watch state is from an older version of Crossfeed; check the chat, then move ${this.file} aside` } as Continuation;
         // A hand-out that was never reported may or may not have been submitted: never offer it again.
         if (current && (current.state === 'claimed' || current.state === 'authorized')) { current.state = 'uncertain'; current.detail = 'the watcher stopped while the extension held this continuation'; }
         this.current = current;
@@ -66,7 +74,7 @@ export class StudioWatch {
   }
   save() {
     const temporary = `${this.file}.${process.pid}.tmp`;
-    try { fs.writeFileSync(temporary, JSON.stringify({ turns: this.turns, current: this.current, handed: this.handed.slice(-500) }), { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, this.file); }
+    try { fs.writeFileSync(temporary, JSON.stringify({ schema: SCHEMA, turns: this.turns, current: this.current, sent: this.sent, prepared: this.prepared }), { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, this.file); }
     finally { fs.rmSync(temporary, { force: true }); }
   }
   note(event: Record<string, unknown>) {
@@ -99,8 +107,8 @@ export class StudioWatch {
       const after = kept ? prompt.turns.slice(current.count) : [];
       if (kept && after.length === 0) { this.lastVersion = meta.version; return 'waiting'; }
       if (kept && after[0].role === 'user' && same(after[0].text, current.message)) {
-        // Delivered, by the extension or by hand: this conversation never gets this message again.
-        if (!this.handed.includes(current.identity)) this.handed.push(current.identity);
+        // Delivered, by the extension or by hand: this message is never offered again.
+        this.mark(current.sha256);
         this.note({ event: 'delivered', request: current.request });
         this.current = null; this.save();
       } else if (current.state === 'ready') {
@@ -119,13 +127,15 @@ export class StudioWatch {
       this.note({ event: plan.state, request: plan.request, error: plan.error });
       return 'waiting';
     }
-    // Results a manual `studio step` already put in the composer are yours to send; the watcher only waits for them.
-    if (plan.state === 'already_staged') { this.note({ event: 'already_staged', request: plan.request }); return 'waiting'; }
-    const message = plan.message!;
+    // Results a manual `studio step` already put in the composer are yours to send; the watcher only waits, and never offers them itself.
+    if (plan.state === 'already_staged') { this.mark(sha(prompt.pending)); this.save(); this.note({ event: 'already_staged', request: plan.request }); return 'waiting'; }
+    const message = plan.message!, digestOf = sha(message);
+    if (this.sent.includes(digestOf)) { this.pause('this message was already sent or handed out once; check the chat'); return 'paused'; }
+    // Results computed earlier may already have been sent by hand; only an offer this watcher made and nobody took is repeated.
+    if (plan.state === 'restage' && !this.prepared.includes(digestOf)) { this.pause('these results were prepared earlier, outside this watch; check the chat and press Run yourself if they were never sent'); return 'paused'; }
     const identity = digest(prompt);
-    if (this.handed.includes(identity)) { this.pause('a message for this exact conversation was already handed to the extension once; check the chat'); return 'paused'; }
     if (this.turns >= this.options.maxTurns) { this.note({ event: 'limit', turns: this.turns }); return 'limit'; }
-    this.turns++;
+    if (!this.prepared.includes(digestOf)) { this.turns++; this.prepared.push(digestOf); }
     this.current = { id: randomBytes(16).toString('base64url'), prompt: drive.id, request: plan.request!, sha256: sha(message), bytes: Buffer.byteLength(message), message,
       header: message.split('\n')[0], count: prompt.turns.length, identity, state: 'ready', created_at: now() };
     this.save();
@@ -143,22 +153,35 @@ export class StudioWatch {
     const current = this.current;
     check(!this.paused && current && current.id === id && current.state === 'ready', 'That continuation is not available', 409, 'studio_claim');
     current.state = 'claimed'; current.claimed_at = this.options.now();
-    this.handed.push(current.identity); this.save();
+    this.mark(current.sha256); this.save();
     this.note({ event: 'claimed', request: current.request });
     return { id: current.id, message: current.message, sha256: current.sha256 };
   }
-  /** The last word before Run is pressed: once, for the claimed message, while nothing is paused or late and Drive still holds the conversation it answers. */
-  authorize(id: unknown) {
-    const current = this.current;
-    check(!this.paused && current && current.id === id && current.state === 'claimed' && this.options.now() - current.claimed_at! <= this.options.claimTimeoutMs, 'Not authorized', 409, 'studio_authorize');
-    let unchanged = false;
+  mark(digestOf: string) {
+    if (!this.sent.includes(digestOf)) this.sent.push(digestOf);
+    this.prepared = this.prepared.filter(item => item !== digestOf);
+  }
+  /** Drive still shows exactly the conversation the claimed message answers, with an empty composer or this message in it and nothing attached. */
+  fresh(current: Continuation) {
     try {
-      // Read the conversation itself, never a cached version: same turns, same finished answer, an empty composer with nothing attached.
       const prompt = parsePrompt(this.options.drive.download());
-      unchanged = prompt.turns.length === current.count && digest(prompt) === current.identity && prompt.pendingEmpty;
-    } catch {}
-    if (!unchanged) { this.pause('the conversation changed on Drive after the message was prepared, or Drive could not be checked; nothing was submitted'); }
-    check(unchanged, 'Not authorized: the conversation changed', 409, 'studio_authorize');
+      const plain = prompt.pendingEmpty || (prompt.pending === current.message && Array.isArray(prompt.data.chunkedPrompt.pendingInputs)
+        && prompt.data.chunkedPrompt.pendingInputs.every((input: unknown) => object(input) && Object.keys(input).every(key => key === 'text' || key === 'role') && (input.role === undefined || input.role === 'user')));
+      return prompt.turns.length === current.count && digest(prompt) === current.identity && plain;
+    } catch { return false; }
+  }
+  held(id: unknown, phase: 'check' | 'authorize') {
+    const current = this.current;
+    check(!this.paused && current && current.id === id && current.state === 'claimed' && this.options.now() - current.claimed_at! <= this.options.claimTimeoutMs, 'Not authorized', 409, `studio_${phase}`);
+    if (!this.fresh(current)) { this.pause('the conversation changed on Drive after the message was prepared, or Drive could not be checked; nothing was submitted'); }
+    check(!this.paused, 'Not authorized: the conversation changed', 409, `studio_${phase}`);
+    return current;
+  }
+  /** Before the extension writes anything: the claim is current and Drive agrees. Changes nothing. */
+  verify(id: unknown) { this.held(id, 'check'); return { ok: true }; }
+  /** The last word, once, right before Run is pressed: Drive is read again with the message already in the composer. */
+  authorize(id: unknown) {
+    const current = this.held(id, 'authorize');
     current.state = 'authorized'; this.save();
     return { ok: true };
   }
@@ -187,13 +210,14 @@ export function serveWatch(watch: StudioWatch, token: string, port: number) {
     if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(host) || auth.length !== expected.length || !timingSafeEqual(auth, expected)) return send(401, { error: 'unauthorized' });
     const url = new URL(request.url ?? '/', `http://${host}`);
     if (request.method === 'GET' && url.pathname === '/studio/next') return send(200, watch.next());
-    if (request.method !== 'POST' || !['/studio/claim', '/studio/authorize', '/studio/report'].includes(url.pathname)) return send(404, { error: 'not_found' });
+    if (request.method !== 'POST' || !['/studio/claim', '/studio/verify', '/studio/authorize', '/studio/report'].includes(url.pathname)) return send(404, { error: 'not_found' });
     void (async () => {
       try {
         const chunks: Buffer[] = []; let size = 0;
         for await (const chunk of request) { size += chunk.length; check(size <= 4096, 'Request too large', 413); chunks.push(chunk); }
         const input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        send(200, url.pathname === '/studio/claim' ? watch.claim(input.id) : url.pathname === '/studio/authorize' ? watch.authorize(input.id) : watch.report(input.id, input.outcome, input.detail));
+        const routes: Record<string, () => unknown> = { '/studio/claim': () => watch.claim(input.id), '/studio/verify': () => watch.verify(input.id), '/studio/authorize': () => watch.authorize(input.id), '/studio/report': () => watch.report(input.id, input.outcome, input.detail) };
+        send(200, routes[url.pathname]());
       } catch (error) { send(error instanceof Fault ? error.status : 400, { error: error instanceof Fault ? error.code : 'invalid_request', message: error instanceof Fault ? error.message : 'Invalid request' }); }
     })();
   });

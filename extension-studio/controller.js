@@ -18,17 +18,16 @@
   }
   // Exactly one match or none: two composers or two Run buttons mean the page is not the one this was written for.
   function only(list) { const unique = [...new Set(list)]; return unique.length === 1 ? unique[0] : null; }
+  // Every way of recognising the composer is asked at once: they must all point at the same single element.
   function findComposer(doc) {
-    for (const selector of ['textarea[aria-label="Enter a prompt"]', 'ms-prompt-input-wrapper textarea', 'ms-chunk-input textarea']) {
-      const found = [...doc.querySelectorAll(selector)];
-      if (found.length) return only(found);
-    }
-    return only([...doc.querySelectorAll('textarea')].filter(area => /prompt/i.test(String(area.getAttribute('placeholder') || area.getAttribute('aria-label') || ''))));
+    return only([
+      ...['textarea[aria-label="Enter a prompt"]', 'ms-prompt-input-wrapper textarea', 'ms-chunk-input textarea'].flatMap(selector => [...doc.querySelectorAll(selector)]),
+      ...[...doc.querySelectorAll('textarea')].filter(area => /prompt/i.test(String(area.getAttribute('placeholder') || area.getAttribute('aria-label') || ''))),
+    ]);
   }
   function buttons(doc) { return [...doc.querySelectorAll('button')]; }
   function findRun(doc) {
-    const exact = buttons(doc).filter(button => button.getAttribute('aria-label') === 'Run');
-    return exact.length ? only(exact) : only(buttons(doc).filter(button => /^Run(\s|$)/.test(label(button)) && !/settings/i.test(label(button))));
+    return only(buttons(doc).filter(button => button.getAttribute('aria-label') === 'Run' || (/^Run(\s|$)/.test(label(button)) && !/settings/i.test(label(button)))));
   }
   function busy(doc) {
     return buttons(doc).some(button => /(^|\s)Stop$/.test(label(button)) || /Cancel generation/i.test(label(button)));
@@ -76,17 +75,18 @@
   async function submit(env, prompt, id, message, composer) {
     const still = () => promptId(env.location.pathname) === prompt && findComposer(env.doc) === composer && !busy(env.doc) && !attachments(composer);
     if (!still() || composer.value !== '') return abandon(env, id, 'the page changed before Crossfeed wrote the message');
-    // The permit comes before anything is written, so a refusal leaves the page exactly as it was.
-    const permit = await env.send({ type: 'permit', id });
-    if (!permit || !permit.ok) return abandon(env, id, `no permit to press Run (${permit && permit.error ? permit.error : 'no answer'})`);
+    // Checked before anything is written, so a refusal leaves the page exactly as it was.
+    const checked = await env.send({ type: 'precheck', id });
+    if (!checked || !checked.ok) return abandon(env, id, `not cleared to write (${checked && checked.error ? checked.error : 'no answer'})`);
     if (!still() || composer.value !== '') return abandon(env, id, 'the page changed before Crossfeed wrote the message');
     if (!env.insert(composer, message)) return abandon(env, id, 'the composer could not be focused; nothing was written');
     const undo = async detail => { if (composer.value === message) env.insert(composer, ''); return abandon(env, id, detail); };
     if (composer.value !== message) return undo('the composer did not take the message exactly; check the chat');
     const run = await waitFor(env, () => { const button = findRun(env.doc); return button && !button.disabled ? button : null; }, 5000);
     if (!run) return undo('the Run button is not available');
-    const allowed = await env.send({ type: 'registered', prompt });
-    if (!allowed || !allowed.registered) return undo('the chat is no longer allowed');
+    // The one-shot permit, once Run is ready: the allowlist again, and the watcher reads Drive again.
+    const permit = await env.send({ type: 'permit', id });
+    if (!permit || !permit.ok) return undo(`no permit to press Run (${permit && permit.error ? permit.error : 'no answer'})`);
     // Last look, with no waiting in between: same chat, same composer holding exactly the message, not generating, same button.
     if (!still() || composer.value !== message || findRun(env.doc) !== run || run.disabled) return undo('the page changed right before Run');
     run.click();

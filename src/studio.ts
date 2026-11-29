@@ -14,7 +14,7 @@ const PROMPT_BYTES = 64 * 1024 * 1024, ID = /^[A-Za-z0-9._-]{1,64}$/, TASK = /^c
 export interface StudioLimits { opBytes: number; turnBytes: number; maxOps: number; readLines: number }
 export const DEFAULT_LIMITS: StudioLimits = { opBytes: 24 * 1024, turnBytes: 96 * 1024, maxOps: 12, readLines: 400 };
 
-export interface StudioTurn { index: number; role: 'user' | 'model'; text: string; finishReason?: string }
+export interface StudioTurn { index: number; role: 'user' | 'model'; text: string; finishReason?: string; media?: string }
 export interface StudioPrompt { data: Record<string, any>; turns: StudioTurn[]; pending: string; pendingEmpty: boolean; indent: number; newline: boolean }
 export interface StudioOp { id: string; op: string; path?: string; query?: string; start_line?: number; max_lines?: number; view?: string; staged?: boolean }
 export interface StudioRequest { task: string; request: string; ops: StudioOp[] }
@@ -28,6 +28,7 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 export const newTask = () => `cf-${randomBytes(6).toString('base64url')}`;
 
 /** Reads AI Studio's saved-prompt JSON. Thought chunks and thought parts are never treated as answers. */
+const MEDIA_KEYS = ['driveDocument', 'driveImage', 'driveVideo', 'driveAudio', 'inlineData', 'inlineImage', 'fileData', 'youtubeVideo', 'image', 'video', 'audio', 'document'];
 export function parsePrompt(source: string): StudioPrompt {
   check(Buffer.byteLength(source) <= PROMPT_BYTES, 'AI Studio conversation file is too large');
   let data: unknown;
@@ -38,7 +39,9 @@ export function parsePrompt(source: string): StudioPrompt {
     if (!object(chunk) || chunk.isThought === true || (chunk.role !== 'user' && chunk.role !== 'model')) return;
     const parts = Array.isArray(chunk.parts) ? chunk.parts.filter((part: unknown) => object(part) && typeof part.text === 'string' && part.thought !== true) : [];
     const text = parts.length ? parts.map((part: { text: string }) => part.text).join('') : typeof chunk.text === 'string' ? chunk.text : '';
-    turns.push({ index, role: chunk.role, text, ...(typeof chunk.finishReason === 'string' ? { finishReason: chunk.finishReason } : {}) });
+    // Attached files belong to the turn too: their fields (not their bytes) are kept as one string, so replacing one changes the turn.
+    const media = [...MEDIA_KEYS.filter(key => key in chunk).map(key => [key, chunk[key]]), ...(Array.isArray(chunk.parts) ? chunk.parts.filter((part: unknown) => object(part) && typeof part.text !== 'string') : [])];
+    turns.push({ index, role: chunk.role, text, ...(typeof chunk.finishReason === 'string' ? { finishReason: chunk.finishReason } : {}), ...(media.length ? { media: JSON.stringify(media) } : {}) });
   });
   const pendingInputs = data.chunkedPrompt.pendingInputs;
   const pending = Array.isArray(pendingInputs) ? pendingInputs.map((input: unknown) => object(input) && typeof input.text === 'string' ? input.text : '').join('') : '';
@@ -207,8 +210,8 @@ function renderResults(request: Pick<StudioRequest, 'task' | 'request'>, outcome
     '', ...sections, '',
     `Next: reply with one new \`\`\`${REQUEST_FENCE} block, or a \`\`\`${FINAL_FENCE} block when you are done.`].join('\n');
 }
-export function protocolErrorMessage(task: string, error: string) {
-  return [`${RESULT_HEADER} task=${task} request=protocol-error ops=0`, `Crossfeed could not run your last request: ${error}.`,
+export function protocolErrorMessage(task: string, error: string, ref?: string) {
+  return [`${RESULT_HEADER} task=${task} request=protocol-error ops=0${ref ? ` ref=${ref}` : ''}`, `Crossfeed could not run your last request: ${error}.`,
     `Nothing was executed. Send a corrected \`\`\`${REQUEST_FENCE} block in the format from the instructions.`].join('\n');
 }
 
@@ -290,7 +293,7 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
   if (decision.state === 'final') return { state: 'final', task: bound, final: decision.text };
   if (decision.state !== 'request' && decision.state !== 'invalid') return { state: decision.state, task: bound };
   // Results belong to the whole conversation that asked for them: editing any earlier turn makes them someone else's.
-  const turnDigest = digest(JSON.stringify(prompt.turns.filter(turn => turn.index <= decision.turn.index).map(turn => [turn.role, turn.text])));
+  const turnDigest = digest(JSON.stringify(prompt.turns.filter(turn => turn.index <= decision.turn.index).map(turn => [turn.role, turn.text, turn.media ?? null])));
   const task = decision.state === 'request' ? decision.request.task : bound;
   if (!task) return { state: 'refused', error: 'The request has no valid task id and this conversation is not bound to a task; pass --task' };
   // A person, not the model, authorizes a task: its id comes from studio instructions on this host or from --task.
@@ -307,8 +310,9 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
   }
   if (!prompt.pendingEmpty) return { state: 'refused', task, request: requestId, error: 'The composer already holds other text; clear it or submit it first' };
   let message: string, ops: StepPlan['ops'];
-  if (seen) message = protocolErrorMessage(task, `request id ${requestId} was already used; use a new id`);
-  else if (decision.state === 'invalid') message = protocolErrorMessage(task, decision.error);
+  // The reference ties a correction to the conversation it answers, so the same correction text never repeats for another one.
+  if (seen) message = protocolErrorMessage(task, `request id ${requestId} was already used; use a new id`, turnDigest.slice(0, 12));
+  else if (decision.state === 'invalid') message = protocolErrorMessage(task, decision.error, turnDigest.slice(0, 12));
   else {
     if (options.dryRun) return { state: 'would_execute', task, request: requestId, ops: decision.request.ops.map(op => ({ id: op.id, op: op.op, ok: (OPS as readonly string[]).includes(op.op) })) };
     // Claim durably before running, so a crash cannot lead to a silent second run.

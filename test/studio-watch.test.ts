@@ -139,7 +139,7 @@ test('review regressions: offers bind to the exact conversation; edits withdraw 
   f.fake.say('model', block('{not json'));
   await watch.tick();
   const second = watch.current!;
-  assert.notEqual(second.id, first.id); assert.equal(second.message, first.message);
+  assert.notEqual(second.id, first.id); assert.equal(second.header.replace(/ ref=\w+/, ''), first.header.replace(/ ref=\w+/, '')); assert.notEqual(second.message, first.message);
   const offer2 = watch.next().continuation!; watch.claim(offer2.id);
   // A metadata-only save: the earlier identical message is not mistaken for delivery.
   f.fake.save(data => { data.runSettings.temperature = 0.5; });
@@ -156,7 +156,7 @@ test('review regressions: offers bind to the exact conversation; edits withdraw 
   g.fake.save(userTurn(rewound.current!.message)); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
   await rewound.tick(); assert.equal(rewound.current!.request, 'r1');
   g.fake.save(data => { data.chunkedPrompt.chunks = [data.chunkedPrompt.chunks[0], { text: 'thinking', role: 'model', isThought: true }, data.chunkedPrompt.chunks[1]]; });
-  assert.equal(await rewound.tick(), 'paused'); assert.match(rewound.paused!, /already handed/);
+  assert.equal(await rewound.tick(), 'paused'); assert.match(rewound.paused!, /already sent/);
 
   // An unclaimed offer is withdrawn when the person answers differently or edits the answer.
   const h = fixture(t); const other = h.make(); t.after(() => other.close());
@@ -265,7 +265,7 @@ test('the extension claims, writes into the empty composer and presses Run exact
   const x = await extension(t); const message = await staged(x);
   const view = page(); const one = x.tab(1, view);
   let typed = '';
-  const watched = x.tab(1, view, msg => { if (msg.type === 'report') typed = view.composer.value || typed; if (msg.type === 'registered' && view.composer.value) typed = view.composer.value; });
+  const watched = x.tab(1, view, msg => { if (msg.type === 'permit') typed = view.composer.value; });
   assert.equal(await x.studio.cycle(watched.env), 'submitted');
   assert.equal(typed, message);
   assert.deepEqual(view.clicks, ['run']); assert.equal(x.session.inflight, undefined); assert.equal(x.watch.current!.state, 'submitted');
@@ -423,5 +423,79 @@ test('review 3: results never move to an edited conversation, and a manual deliv
   await other.tick(); assert.equal(other.current, null);
   // Rewound to before the manual submission: the same message is not offered a second time.
   g.fake.save(data => { data.chunkedPrompt.chunks.pop(); });
-  assert.equal(await other.tick(), 'paused'); assert.match(other.paused!, /already handed/);
+  assert.equal(await other.tick(), 'paused'); assert.match(other.paused!, /already sent/);
+});
+
+test('review 4: Drive is read again once Run is ready; a submission meanwhile stops the click', async t => {
+  const x = await extension(t); const message = await staged(x);
+  const view = page();
+  const one = x.tab(1, view, msg => { if (msg.type === 'permit') x.f.fake.save(userTurn('a question sent from another tab')); });
+  assert.equal(await x.studio.cycle(one.env), 'failed');
+  assert.deepEqual(view.clicks, []); assert.equal(view.composer.value, '');
+  assert.match(x.watch.paused!, /changed on Drive/);
+  assert.notEqual(message, '');
+  // Two Run buttons found by different rules: nothing is pressed.
+  const y = await extension(t); await staged(y);
+  const twin = page(); const doc = twin.doc as any; const all = doc.querySelectorAll;
+  doc.querySelectorAll = (selector: string) => selector === 'button' ? [...all(selector), { disabled: false, textContent: 'Run', getAttribute: () => null, click() { twin.clicks.push('other'); } }] : all(selector);
+  assert.equal(await y.studio.cycle(y.tab(1, twin).env), 'failed'); assert.deepEqual(twin.clicks, []); assert.equal(twin.composer.value, '');
+  // A second textarea that only the fallback rule recognises makes the composer ambiguous.
+  const z = await extension(t); await staged(z);
+  const pair = page(); const pdoc = pair.doc as any; const pall = pdoc.querySelectorAll;
+  pdoc.querySelectorAll = (selector: string) => selector === 'textarea' ? [pair.composer, { value: '', getAttribute: (name: string) => name === 'placeholder' ? 'Type a prompt' : null }] : pall(selector);
+  assert.equal(await z.studio.cycle(z.tab(1, pair).env), 'no_composer');
+});
+
+test('review 4: a delivered message is never offered again, whatever is edited or rewound', async t => {
+  // Delivered by the extension, then rewound with an earlier answer's finish marker removed.
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  await watch.tick();
+  const first = watch.next().continuation!; watch.claim(first.id); watch.authorize(first.id); watch.report(first.id, 'submitted', undefined);
+  f.fake.save(userTurn(watch.current!.message)); f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list' }] }));
+  await watch.tick();
+  const second = watch.next().continuation!; const text = watch.current!.message;
+  watch.claim(second.id); watch.authorize(second.id); watch.report(second.id, 'submitted', undefined);
+  f.fake.save(userTurn(text)); await watch.tick(); assert.equal(watch.current, null);
+  f.fake.save(data => { data.chunkedPrompt.chunks.pop(); delete data.chunkedPrompt.chunks[1].finishReason; });
+  assert.equal(await watch.tick(), 'paused'); assert.match(watch.paused!, /already sent/);
+
+  // Staged by a manual `studio step`, sent by hand, then rewound.
+  const g = fixture(t);
+  await studioMain(['instructions', '--root', g.root, '--task', TASK, '--state-dir', path.dirname(g.directory)], {}, { log: () => {} });
+  g.fake.say('user', 'Go'); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  await studioMain(['step', '--root', g.root, '--drive', ID, '--state-dir', path.dirname(g.directory)], {}, { log: () => {}, runner: g.fake.runner });
+  const pending = g.fake.state.data.chunkedPrompt.pendingInputs[0].text;
+  assert.match(pending, /^crossfeed-results/);
+  const other = g.make(); t.after(() => other.close());
+  assert.equal(await other.tick(), 'waiting'); assert.equal(other.current, null);
+  g.fake.save(userTurn(pending)); await other.tick();
+  g.fake.save(data => { data.chunkedPrompt.chunks.pop(); });
+  assert.equal(await other.tick(), 'paused'); assert.match(other.paused!, /already sent/);
+
+  // Results prepared earlier by someone else (no record here) pause instead of being offered.
+  const h = fixture(t);
+  await studioMain(['instructions', '--root', h.root, '--task', TASK, '--state-dir', path.dirname(h.directory)], {}, { log: () => {} });
+  h.fake.say('user', 'Go'); h.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  await studioMain(['step', '--root', h.root, '--drive', ID, '--state-dir', path.dirname(h.directory)], {}, { log: () => {}, runner: h.fake.runner });
+  h.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
+  const third = h.make(); t.after(() => third.close());
+  assert.equal(await third.tick(), 'paused'); assert.match(third.paused!, /prepared earlier/);
+});
+
+test('review 4: watch state from an older version is not trusted, and a replaced attachment is a new conversation', async t => {
+  const f = fixture(t);
+  fs.mkdirSync(f.directory, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(f.directory, `watch-${ID}.json`), JSON.stringify({ turns: 3, current: null, handed: ['abc'] }), { mode: 0o600 });
+  const old = f.make(); t.after(() => old.close());
+  assert.equal(old.next().state, 'paused'); assert.match(old.paused!, /older version/);
+
+  const g = fixture(t); const watch = g.make(); t.after(() => watch.close());
+  g.fake.save(data => data.chunkedPrompt.chunks.push({ text: 'Look at this', role: 'user', driveImage: { id: 'image-A' } }));
+  g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
+  await watch.tick();
+  assert.match(watch.current!.message, /hello watcher/);
+  g.fake.save(data => { data.chunkedPrompt.chunks[0].driveImage = { id: 'image-B' }; });
+  await watch.tick();
+  assert.doesNotMatch(watch.current!.message, /hello watcher/); assert.match(watch.current!.message, /already used/);
 });
