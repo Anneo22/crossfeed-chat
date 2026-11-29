@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { defaultDirectory } from './config.ts';
-import { check } from './security.ts';
+import { check, Fault } from './security.ts';
 import { Workbench } from './workbench.ts';
 import { DriveSource, listConversations, gwsRunner } from './studio-drive.ts';
+import { StudioWatch, extensionToken, serveWatch } from './studio-watch.ts';
 import type { Runner } from './studio-drive.ts';
 import { StudioLedger, instructions, newTask, parsePrompt, planStep, withPending, writeLocal, DEFAULT_LIMITS } from './studio.ts';
 
@@ -18,18 +19,28 @@ export const studioHelp = `Crossfeed Chat · AI Studio bridge (phase 1: read-onl
         Read the saved conversation. If Gemini's last finished answer holds a crossfeed-request
         block, run its read-only operations on REPO and stage the real results in the
         conversation's composer (pendingInputs). Then reopen the chat in AI Studio, check the
-        composer and press Run. Never runs a request twice and never overwrites your own draft.`;
+        composer and press Run. Never runs a request twice and never overwrites your own draft.
+  studio watch --root REPO --drive FILE_ID [--task ID] [--port 4329] [--interval 5] [--max-turns 40] [--out FILE]
+        Keep the conversation going until Gemini's crossfeed-final answer: each finished request
+        is run and staged, and the Crossfeed Studio extension reloads the chat, checks the
+        composer and presses Run once. Pauses (exit 2) instead of guessing when anything is uncertain.
+  studio token
+        Print the token to paste into the Crossfeed Studio extension's options.
+  All Drive commands accept --gws-config DIR to use a separate gws sign-in (the AI Studio account).`;
 
-export interface StudioIO { log: (message: string) => void; runner?: Runner }
+export interface StudioIO { log: (message: string) => void; runner?: Runner; signal?: AbortSignal; sleep?: (ms: number) => Promise<void> }
 export async function studioMain(argv: string[], env: Record<string, string | undefined>, io: StudioIO) {
   const { values: flags, positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: {
     root: { type: 'string' }, task: { type: 'string' }, file: { type: 'string' }, drive: { type: 'string' }, name: { type: 'string' },
     'dry-run': { type: 'boolean' }, print: { type: 'boolean' }, 'state-dir': { type: 'string' }, help: { type: 'boolean' },
+    'gws-config': { type: 'string' }, port: { type: 'string' }, interval: { type: 'string' }, 'max-turns': { type: 'string' }, out: { type: 'string' },
   } });
   const [command] = positionals;
   if (flags.help || !command) { io.log(studioHelp); return; }
-  check(positionals.length === 1 && ['instructions', 'list', 'step'].includes(command), 'Use studio instructions, list or step');
+  check(positionals.length === 1 && ['instructions', 'list', 'step', 'watch', 'token'].includes(command), 'Use studio instructions, list, step, watch or token');
   const directory = path.join(flags['state-dir'] ?? defaultDirectory(env), 'studio');
+  const runner = io.runner ?? gwsRunner('gws', flags['gws-config'] ? path.resolve(flags['gws-config']) : undefined);
+  if (command === 'token') { io.log(extensionToken(directory)); return; }
   const root = () => { check(flags.root, 'Pass --root with the repository Gemini may read'); return fs.realpathSync(flags.root); };
   if (command === 'instructions') {
     const repository = path.basename(root()), task = flags.task ?? newTask();
@@ -39,7 +50,8 @@ export async function studioMain(argv: string[], env: Record<string, string | un
     io.log(instructions(task, repository));
     return;
   }
-  if (command === 'list') { io.log(JSON.stringify(listConversations(io.runner ?? gwsRunner(), flags.name), null, 2)); return; }
+  if (command === 'list') { io.log(JSON.stringify(listConversations(runner, flags.name), null, 2)); return; }
+  if (command === 'watch') return watchMain(flags, directory, runner, io);
   check(!!flags.file !== !!flags.drive, 'Pass exactly one of --file PATH or --drive FILE_ID');
   const repository = root();
   const unlock = StudioLedger.lock(directory);
@@ -54,7 +66,7 @@ export async function studioMain(argv: string[], env: Record<string, string | un
       before = fs.readFileSync(file, 'utf8'); sourceKey = `file:${file}`;
       write = next => writeLocal(file, before, next, path.join(directory, 'backups'));
     } else {
-      const drive = new DriveSource(flags.drive!, path.join(directory, 'drive'), io.runner ?? gwsRunner());
+      const drive = new DriveSource(flags.drive!, path.join(directory, 'drive'), runner);
       const meta = drive.meta(); before = drive.download(); sourceKey = `drive:${meta.id}`;
       const backups = path.join(directory, 'backups');
       write = next => {
@@ -87,4 +99,41 @@ export async function studioMain(argv: string[], env: Record<string, string | un
     if (flags.print && plan.final) io.log(plan.final);
     return summary;
   } finally { await bench?.close(); unlock(); }
+}
+
+interface WatchFlags { root?: string; drive?: string; task?: string; port?: string; interval?: string; 'max-turns'?: string; out?: string }
+async function watchMain(flags: WatchFlags, directory: string, runner: Runner, io: StudioIO) {
+  check(flags.root && flags.drive, 'Use studio watch --root REPO --drive FILE_ID');
+  const port = Number(flags.port ?? 4329), interval = Number(flags.interval ?? 5), maxTurns = Number(flags['max-turns'] ?? 40);
+  check(Number.isInteger(port) && port > 1024 && port < 65536, 'Invalid --port');
+  check(Number.isFinite(interval) && interval >= 1 && interval <= 300, '--interval is 1 to 300 seconds');
+  check(Number.isInteger(maxTurns) && maxTurns >= 1 && maxTurns <= 500, '--max-turns is 1 to 500');
+  const repository = fs.realpathSync(flags.root);
+  const unlock = StudioLedger.lock(directory);
+  const sleep = io.sleep ?? (ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); io.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); }));
+  const watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns,
+    log: event => io.log(JSON.stringify(event)) });
+  const server = await serveWatch(watch, extensionToken(directory), port);
+  io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'In the Crossfeed Studio extension, allow this chat; it continues the chat after each staged step.' }));
+  let result: string = 'waiting', failures = 0;
+  try {
+    while (!io.signal?.aborted) {
+      try { result = await watch.tick(); failures = 0; }
+      catch (error) {
+        // Drive or gws hiccups are retried; three in a row stop the watch with the reason.
+        if (++failures >= 3) { io.log(JSON.stringify({ event: 'stopped', reason: error instanceof Fault ? error.message : 'unexpected error' })); result = 'paused'; break; }
+        io.log(JSON.stringify({ event: 'retry', reason: error instanceof Fault ? error.message : 'unexpected error' }));
+      }
+      if (result !== 'waiting') break;
+      await sleep(interval * 1000);
+    }
+    if (result === 'final') {
+      if (flags.out) fs.writeFileSync(flags.out, watch.final + '\n', { mode: 0o600 });
+      io.log(watch.final ?? '');
+    }
+    return { state: result, turns: watch.turns, final: watch.final };
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await watch.close(); unlock();
+  }
 }

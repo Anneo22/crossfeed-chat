@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { Workbench, lineWindow } from './workbench.ts';
 import { check, Fault, object, privateDirectory } from './security.ts';
 
@@ -116,8 +117,17 @@ function cut(text: string, bytes: number) {
 }
 
 /** Runs the request's operations one at a time through the workbench's read-only tools. */
+/** Files git shows (tracked, plus untracked that .gitignore does not hide), or undefined outside a git repository. */
+export function visibleFiles(root: string): Set<string> | undefined {
+  const result = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: root, encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024 * 1024,
+    env: { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' } });
+  return result.status === 0 ? new Set(result.stdout.split('\0').filter(Boolean)) : undefined;
+}
+
+/** Runs the request's operations one at a time through the workbench's read-only tools. Files git ignores stay out of sight. */
 export async function execute(request: StudioRequest, bench: Workbench, limits: StudioLimits = DEFAULT_LIMITS): Promise<Outcome[]> {
-  const root = bench.roots[0].id, outcomes: Outcome[] = [];
+  const root = bench.roots[0].id, outcomes: Outcome[] = [], visible = visibleFiles(bench.roots[0].path);
+  const shown = (file: string) => !visible || visible.has(file);
   let budget = limits.turnBytes;
   for (const op of request.ops) {
     const where = op.path ?? '.';
@@ -126,12 +136,14 @@ export async function execute(request: StudioRequest, bench: Workbench, limits: 
       let title = `${op.op} ${where}`, body = '', note: string | undefined, window: { start: number; total: number } | undefined;
       if (op.op === 'list') {
         const result = await bench.call('workbench_list', { root, ...(op.path && op.path !== '.' ? { path: op.path } : {}) }, { client: 'studio' });
-        body = result.files.join('\n'); title = `list ${where} · ${result.files.length} files`; if (result.truncated) note = 'list truncated; list a subdirectory';
+        const files = result.files.filter(shown);
+        body = files.join('\n'); title = `list ${where} · ${files.length} files`; if (result.truncated) note = 'list truncated; list a subdirectory';
       } else if (op.op === 'read') {
         check(op.path, 'read needs a path');
         const max = Math.min(op.max_lines ?? limits.readLines, limits.readLines * 5);
         check(op.start_line === undefined || op.start_line >= 1, 'start_line must be 1 or more');
         check(max >= 1, 'max_lines must be 1 or more');
+        check(shown(op.path), 'That file is ignored by git or does not exist', 403);
         // Redact the whole file before windowing, so a window cannot start inside a key block.
         const whole = await bench.call('workbench_read', { root, path: op.path }, { client: 'studio' });
         const result = lineWindow(redactCredentials(whole.text), op.start_line ?? 1, max);
@@ -139,8 +151,9 @@ export async function execute(request: StudioRequest, bench: Workbench, limits: 
       } else if (op.op === 'search') {
         check(op.query, 'search needs a query (a literal string)');
         const result = await bench.call('workbench_search', { root, query: op.query, ...(op.path && op.path !== '.' ? { path: op.path } : {}) }, { client: 'studio' });
-        body = result.matches.map(match => `${match.path}:${match.line}: ${match.text}`).join('\n');
-        title = `search ${JSON.stringify(op.query)} in ${where} · ${result.matches.length} matches`; if (result.truncated) note = 'matches truncated; narrow the path or query';
+        const matches = result.matches.filter(match => shown(match.path));
+        body = matches.map(match => `${match.path}:${match.line}: ${match.text}`).join('\n');
+        title = `search ${JSON.stringify(op.query)} in ${where} · ${matches.length} matches`; if (result.truncated) note = 'matches truncated; narrow the path or query';
       } else if (op.op === 'git') {
         const view = op.view ?? 'status';
         check(view === 'status' || view === 'diff', 'git view must be status or diff');

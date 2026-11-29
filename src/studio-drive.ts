@@ -9,8 +9,10 @@ export const PROMPT_MIME = 'application/vnd.google-makersuite.prompt';
 export interface DriveMeta { id: string; name: string; mimeType: string; version: string; modifiedTime: string; size?: string }
 export type Runner = (args: string[], cwd?: string) => { status: number | null; stdout: string };
 // gws reads --upload and writes --output only inside its working directory, so file transfers run in the scratch folder.
-export const gwsRunner = (binary = 'gws'): Runner => (args, cwd) => {
-  const result = spawnSync(binary, args, { cwd, encoding: 'utf8', timeout: 60_000, maxBuffer: 80 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+// configDir selects a separate gws sign-in (GOOGLE_WORKSPACE_CLI_CONFIG_DIR), such as the Google account AI Studio uses.
+export const gwsRunner = (binary = 'gws', configDir?: string): Runner => (args, cwd) => {
+  const env = configDir ? { ...process.env, GOOGLE_WORKSPACE_CLI_CONFIG_DIR: configDir } : process.env;
+  const result = spawnSync(binary, args, { cwd, env, encoding: 'utf8', timeout: 60_000, maxBuffer: 80 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
   return { status: result.status, stdout: result.stdout ?? '' };
 };
 const FILE_ID = /^[A-Za-z0-9_-]{10,128}$/;

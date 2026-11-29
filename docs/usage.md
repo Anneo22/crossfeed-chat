@@ -277,11 +277,11 @@ Every full command receives a private audit record in `workbench.jsonl`: a uniqu
 
 File tools reject symlinks, hardlinks, traversal, git internals, dotenv files and credential-shaped paths. Exact edits require one occurrence of the supplied `before` text; an empty `before` creates a new file only. Reads accept UTF-8 text up to 256 KiB. Pass `start_line` and `max_lines` (at most 5000) to `workbench_read` to get one window of a long file instead of all of it; the result then also gives `start_line`, `end_line`, `total_lines` and, when more follows, `next_start_line`. Without them a read returns the whole file as before. List, search and git responses are bounded. Each call gets a private local audit entry in `workbench.jsonl`, containing the tool, client, root identifier, time and outcome, without contents or command output. Credential refusal is based on filenames; ordinary source files are not scanned for embedded secrets. Use a worktree intended for the chat, with one writer at a time.
 
-## Google AI Studio chats (phase 1)
+## Google AI Studio chats
 
 A Gemini chat in [Google AI Studio](https://aistudio.google.com/) can read a local repository a little at a time, without uploading it. AI Studio has no custom connectors, so the exchange runs through the conversation file that AI Studio saves to your Google Drive: Gemini ends its answer with a `crossfeed-request` block, Crossfeed runs those operations on your computer and writes the real results into the conversation's composer, and you reopen the chat and press Run.
 
-Phase 1 is deliberately read-only and manual: Gemini can list, read windows of, search, and see `git status`/`diff` of one repository. It cannot edit or run anything, and Crossfeed never presses Run.
+Gemini can list, read windows of, search, and see `git status`/`diff` of one repository; files git ignores stay out of sight. It cannot edit or run anything. You can press Run yourself after each step, or let `studio watch` and the Crossfeed Studio extension continue the chat for you (below).
 
 1. Print the instructions for a new task and paste them into a new AI Studio chat (as the system instruction, or at the top of your first message), followed by your question:
 
@@ -303,7 +303,27 @@ Phase 1 is deliberately read-only and manual: Gemini can list, read windows of, 
 
 4. Reload the chat in AI Studio, check that the composer starts with `crossfeed-results task=…`, and press Run. Repeat steps 3 and 4 until Gemini answers with a `crossfeed-final` block.
 
-Drive access goes through the Google Workspace CLI, `gws` (Homebrew `googleworkspace-cli`; not an officially supported Google product), signed in to the same Google account as AI Studio; Crossfeed never handles the OAuth credentials. `--file PATH` works on a downloaded conversation file instead. `--dry-run` reports what would run without running or writing anything, and `--print` also prints the staged message.
+### Let Crossfeed continue the chat
+
+`studio watch` keeps one conversation going until Gemini answers with `crossfeed-final`. It reads the conversation from Drive every few seconds, runs each finished request once, stages the results, and offers them to the **Crossfeed Studio** extension. The extension reloads the chat, checks that the composer holds exactly the staged text (writing it itself if AI Studio saved over it), presses Run once and reports back. It works in Chrome, Brave and other Chromium browsers on macOS and Linux.
+
+1. Load `extension-studio/` as an unpacked extension (Developer mode in `chrome://extensions` or `brave://extensions`). It needs no build. It is separate from the ChatGPT wake extension.
+2. Start the watcher, then paste its token into the extension's options:
+
+   ```sh
+   node src/cli.ts studio watch --root /path/to/repo --drive <file-id> --out answer.md
+   node src/cli.ts studio token        # in another terminal; paste into the extension's options
+   ```
+
+3. Open the chat in AI Studio, click the Crossfeed Studio icon and choose **Let Crossfeed continue this chat**. Only chats you allow there are ever touched.
+
+The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). It stops and explains instead of guessing (exit status 2) when the extension claimed a message but never reported, when Run did not start, when the composer held other text, or when a submitted message never reached Drive; check the chat, then start it again. A message handed to the extension is never offered again, and the extension marks a message as pressed before it presses Run, so a reload at the wrong moment is reported, not repeated. The extension leaves a chat alone while Gemini is generating or while the composer holds anything but the staged text. `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), answers only requests that carry the token, and checks the Host header.
+
+AI Studio saves a chat to Drive only after you allow it once ("Save your conversations in Google Drive"); it saves a finished answer about half a minute after it ends.
+
+### Accounts
+
+Drive access goes through the Google Workspace CLI, `gws` (Homebrew `googleworkspace-cli`; not an officially supported Google product), signed in to the same Google account as AI Studio; Crossfeed never handles the OAuth credentials. To keep that account apart from your usual gws sign-in, give it its own folder: `GOOGLE_WORKSPACE_CLI_CONFIG_DIR=~/.config/gws-studio gws auth login -s drive` once, then pass `--gws-config ~/.config/gws-studio` to `studio list`, `step` and `watch`. On Linux, install gws from its releases or npm (`@googleworkspace/cli`). `--file PATH` works on a downloaded conversation file instead. `--dry-run` reports what would run without running or writing anything, and `--print` also prints the staged message.
 
 What each step guarantees:
 

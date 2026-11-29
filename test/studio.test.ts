@@ -255,3 +255,16 @@ test('review regressions: key interiors stay hidden in windows and oversized fie
   assert.throws(() => validateRequest({ task: TASK, request: 'r2', ops: [{ op: 'x'.repeat(110000) }] }), /op name/);
   assert.throws(() => validateRequest({ task: TASK, request: 'r2', ops: [{ op: 'read', path: 'p'.repeat(2000) }] }), /1024/);
 });
+
+test('files git ignores stay out of list, read and search', async t => {
+  const f = fixture(t); await issue(f);
+  fs.writeFileSync(path.join(f.root, '.gitignore'), 'scratch/\n');
+  fs.mkdirSync(path.join(f.root, 'scratch')); fs.writeFileSync(path.join(f.root, 'scratch', 'notes.txt'), 'gateway private notes\n');
+  fs.writeFileSync(f.file, conversation(ask([{ id: 'a', op: 'list' }, { id: 'b', op: 'read', path: 'scratch/notes.txt' }, { id: 'c', op: 'search', query: 'gateway' }])));
+  await step(f);
+  const message = pendingOf(f.file);
+  assert.doesNotMatch(message, /private notes/); assert.match(message, /list \. · 4 files/);
+  assert.match(message, /### b · read scratch\/notes\.txt · not run\nrefused: That file is ignored by git/);
+  assert.match(message, /src\/app\.ts:1: export const gateway = 1;/);
+  assert.match(message, /\.gitignore/);
+});

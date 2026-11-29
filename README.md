@@ -55,7 +55,7 @@ node src/cli.ts worker add sol --row "GPT-6" --level 2
 
 `sol` is a name you choose; `--row` is the model's label in ChatGPT's model menu and `--level` its thinking level (0 Instant to 4 Pro). Point your agent at `http://127.0.0.1:4319/v1` with your key and the model `chatgpt:sol`. To give your own chats local tools, start the server with `--workbench /path/to/repo` and add the `crossfeed-tools` connector at `/tools/mcp`.
 
-A Gemini chat in Google AI Studio can read a local repository too, a few files at a time, through `node src/cli.ts studio` ([docs/usage.md](docs/usage.md#google-ai-studio-chats-phase-1)).
+A Gemini chat in Google AI Studio can read a local repository too, a few files at a time, and Crossfeed can keep that chat going by itself: `node src/cli.ts studio watch` with the small Crossfeed Studio extension ([docs/usage.md](docs/usage.md#google-ai-studio-chats)).
 
 [docs/usage.md](docs/usage.md) covers wake modes, several chats per worker, attachments, deadlines, Pi sessions, the workbench and its shell modes, the tools bridge, Linux setup and stored data.
 
