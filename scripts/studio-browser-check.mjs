@@ -1,0 +1,92 @@
+// Browser check for the AI Studio bridge: the real Crossfeed Studio extension in a real Chromium,
+// a stand-in AI Studio page served at the real address, the real `studio watch` CLI and a fake gws.
+// It needs playwright-core somewhere on disk; nothing is installed into this repository.
+//   PLAYWRIGHT_CORE_DIR=/path/containing/node_modules/ CHROMIUM=/path/to/chromium node scripts/studio-browser-check.mjs
+// Passes when the extension presses Run exactly once and the watcher ends on the final answer.
+// With E2E_DRAFT="some text" in the composer, passes when nothing is pressed and the text stays.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+const require = createRequire(process.env.PLAYWRIGHT_CORE_DIR || import.meta.url);
+const { chromium } = require('playwright-core');
+
+const FAKE_GWS = "#!/usr/bin/env node\n// Fake gws for the browser end-to-end test: one AI Studio conversation kept in $FAKE_DRIVE.\nconst fs = require('fs'), path = require('path');\nconst store = process.env.FAKE_DRIVE, metaFile = store + '.meta';\nconst args = process.argv.slice(2), params = JSON.parse(args[args.indexOf('--params') + 1] || '{}');\nconst meta = () => fs.existsSync(metaFile) ? JSON.parse(fs.readFileSync(metaFile, 'utf8')) : { version: 1 };\nconst out = value => process.stdout.write(JSON.stringify(value));\nif (args[2] === 'get' && params.alt === 'media') { fs.copyFileSync(store, path.join(process.cwd(), args[args.indexOf('--output') + 1])); out({ status: 'success' }); }\nelse if (args[2] === 'get') out({ id: params.fileId, name: 'E2E chat', mimeType: 'application/vnd.google-makersuite.prompt', version: String(meta().version), modifiedTime: new Date(Date.now() - 60000).toISOString() });\nelse if (args[2] === 'update') { fs.copyFileSync(path.join(process.cwd(), args[args.indexOf('--upload') + 1]), store); fs.writeFileSync(metaFile, JSON.stringify({ version: meta().version + 1 })); out({}); }\nelse process.exit(1);\n";
+const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'crossfeed-studio-browser-'));
+const bin = path.join(work, 'bin'); fs.mkdirSync(bin);
+fs.writeFileSync(path.join(bin, 'gws'), FAKE_GWS, { mode: 0o755 });
+const state = path.join(work, 'state'); fs.mkdirSync(state, { mode: 0o700 });
+const drive = path.join(work, 'drive.json');
+const ID = 'e2ePromptABCDEFGHIJ', TASK = 'cf-E2eTest01', PORT = 4300 + Math.floor(Math.random() * 600);
+const fence = (kind, body) => '```' + kind + '\n' + body + '\n```';
+fs.writeFileSync(drive, JSON.stringify({ runSettings: { model: 'models/gemini-test' }, chunkedPrompt: { chunks: [
+  { text: 'Go', role: 'user' },
+  { text: 'Let me look.\n\n' + fence('crossfeed-request', JSON.stringify({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md', max_lines: 3 }] })), role: 'model', finishReason: 'STOP' },
+], pendingInputs: [{ text: '', role: 'user' }] } }, null, 2));
+const env = { ...process.env, PATH: bin + ':' + process.env.PATH, FAKE_DRIVE: drive };
+const cli = (...args) => spawnSync(process.execPath, [path.join(repo, 'src/cli.ts'), 'studio', ...args, '--state-dir', state], { env, encoding: 'utf8' });
+cli('instructions', '--root', repo, '--task', TASK);
+const token = cli('token').stdout.trim();
+const watcher = spawn(process.execPath, [path.join(repo, 'src/cli.ts'), 'studio', 'watch', '--root', repo, '--drive', ID, '--task', TASK, '--state-dir', state, '--port', String(PORT), '--interval', '1', '--out', path.join(work, 'final.md')], { env });
+let log = ''; watcher.stdout.on('data', chunk => { log += chunk; }); watcher.stderr.on('data', chunk => { log += chunk; });
+const exited = new Promise(resolve => watcher.on('exit', code => resolve(code)));
+
+// The stand-in page: composer from Drive's pendingInputs, a Run button that "generates" and saves.
+let runs = 0;
+const save = mutate => { const data = JSON.parse(fs.readFileSync(drive, 'utf8')); mutate(data); fs.writeFileSync(drive, JSON.stringify(data, null, 2)); const meta = JSON.parse(fs.existsSync(drive + '.meta') ? fs.readFileSync(drive + '.meta', 'utf8') : '{"version":1}'); fs.writeFileSync(drive + '.meta', JSON.stringify({ version: meta.version + 1 })); };
+const html = () => {
+  const pending = JSON.parse(fs.readFileSync(drive, 'utf8')).chunkedPrompt.pendingInputs.map(input => input.text || '').join('');
+  return `<!doctype html><title>Stand-in AI Studio</title><textarea aria-label="Enter a prompt"></textarea><button aria-label="Run">Run keyboard_return</button><button>Run settings</button>
+<script>
+const area = document.querySelector('textarea'); area.value = ${JSON.stringify(process.env.E2E_DRAFT || pending)};
+const run = document.querySelector('button[aria-label="Run"]');
+run.addEventListener('click', async () => {
+  const text = area.value; area.value = ''; run.removeAttribute('aria-label'); run.textContent = 'progress_activity Stop';
+  await fetch('/__run', { method: 'POST', body: text });
+  setTimeout(() => { run.setAttribute('aria-label', 'Run'); run.textContent = 'Run keyboard_return'; }, 1500);
+});
+</script>`;
+};
+
+const extension = path.join(repo, 'extension-studio');
+const profile = fs.mkdtempSync(path.join(work, 'profile-'));
+let browser;
+try { browser = await chromium.launchPersistentContext(profile, { ...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {}), channel: 'chromium', headless: true, args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] }); } catch (error) { watcher.kill('SIGTERM'); throw error; }
+let result;
+try {
+  await browser.route('https://aistudio.google.com/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/__run') {
+      runs++;
+      const text = route.request().postData();
+      save(data => { data.chunkedPrompt.chunks.push({ text, role: 'user' }); data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
+      setTimeout(() => save(data => data.chunkedPrompt.chunks.push({ text: 'Read it.\n\n' + fence('crossfeed-final', 'README starts with the Crossfeed Chat header.'), role: 'model', finishReason: 'STOP' })), 1000);
+      return route.fulfill({ status: 200, body: 'ok' });
+    }
+    return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html() });
+  });
+  let [worker] = browser.serviceWorkers();
+  worker ??= await browser.waitForEvent('serviceworker');
+  await worker.evaluate(([url, token, id]) => chrome.storage.local.set({ url, token, registered: [id] }), [`http://127.0.0.1:${PORT}`, token, ID]);
+  const page = await browser.newPage();
+  await page.goto(`https://aistudio.google.com/u/6/prompts/${ID}`);
+  const deadline = Date.now() + (process.env.E2E_DRAFT ? 20000 : 60000);
+  const states = [];
+  while (Date.now() < deadline && watcher.exitCode === null) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const seen = await worker.evaluate(async () => { const tabs = await chrome.tabs.query({}); const out = []; for (const tab of tabs) { try { out.push((await chrome.tabs.sendMessage(tab.id, { type: 'whoami' })).state); } catch {} } return out.join(','); }).catch(error => 'eval:' + error.message.slice(0, 60));
+    if (states.at(-1) !== seen) states.push(seen);
+  }
+  const composer = await page.evaluate(() => document.querySelector('textarea').value).catch(() => null);
+  result = { watcherExit: watcher.exitCode, runs, states, composer, final: fs.existsSync(path.join(work, 'final.md')) ? fs.readFileSync(path.join(work, 'final.md'), 'utf8').trim() : null,
+    events: log.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line).event; } catch { return line.slice(0, 80); } }) };
+} finally {
+  await browser.close();
+  if (watcher.exitCode === null) watcher.kill('SIGTERM');
+  await exited;
+}
+console.log(JSON.stringify(result, null, 2));
+fs.rmSync(work, { recursive: true, force: true });
+process.exitCode = process.env.E2E_DRAFT ? (result && result.runs === 0 && result.composer === process.env.E2E_DRAFT ? 0 : 1) : (result && result.watcherExit === 0 && result.runs === 1 && result.final ? 0 : 1);

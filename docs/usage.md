@@ -328,6 +328,8 @@ How it avoids doing the wrong thing:
 
 The watcher reads Drive only after AI Studio has been quiet for 15 seconds, because AI Studio saves in bursts after an answer.
 
+To check the extension in your own browser build without a Google account, `scripts/studio-browser-check.mjs` loads it into Chromium against a stand-in AI Studio page and the real watcher. It needs `playwright-core` somewhere on disk (`PLAYWRIGHT_CORE_DIR`) and optionally a browser binary (`CHROMIUM`); it passes when Run is pressed exactly once and the watcher ends on the final answer. With `E2E_DRAFT="some text"`, it passes when your text stays untouched and nothing is pressed.
+
 AI Studio saves a chat to Drive only after you allow it once ("Save your conversations in Google Drive"); it saves a finished answer about half a minute after it ends.
 
 ### On Linux
