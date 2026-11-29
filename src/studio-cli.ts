@@ -32,13 +32,17 @@ export async function studioMain(argv: string[], env: Record<string, string | un
   const directory = path.join(flags['state-dir'] ?? defaultDirectory(env), 'studio');
   const root = () => { check(flags.root, 'Pass --root with the repository Gemini may read'); return fs.realpathSync(flags.root); };
   if (command === 'instructions') {
-    const task = flags.task ?? newTask();
-    io.log(instructions(task, path.basename(root())));
+    const repository = path.basename(root()), task = flags.task ?? newTask();
+    check(/^cf-[A-Za-z0-9_-]{4,60}$/.test(task), 'A task id looks like cf- followed by 4-60 letters, digits, dash or underscore');
+    const unlock = StudioLedger.lock(directory);
+    try { const ledger = new StudioLedger(directory); ledger.issued[task] = new Date().toISOString(); ledger.save(); } finally { unlock(); }
+    io.log(instructions(task, repository));
     return;
   }
   if (command === 'list') { io.log(JSON.stringify(listConversations(io.runner ?? gwsRunner(), flags.name), null, 2)); return; }
   check(!!flags.file !== !!flags.drive, 'Pass exactly one of --file PATH or --drive FILE_ID');
   const repository = root();
+  const unlock = StudioLedger.lock(directory);
   const ledger = new StudioLedger(directory);
   let bench: Workbench | undefined;
   const workbench = () => bench ??= new Workbench({ roots: [repository], directory: path.join(directory, 'workbench') });
@@ -82,5 +86,5 @@ export async function studioMain(argv: string[], env: Record<string, string | un
     if (flags.print && plan.message) io.log(plan.message);
     if (flags.print && plan.final) io.log(plan.final);
     return summary;
-  } finally { await bench?.close(); }
+  } finally { await bench?.close(); unlock(); }
 }

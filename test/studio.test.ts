@@ -26,6 +26,7 @@ function fixture(t: import('node:test').TestContext) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   return { base, root, state, file: path.join(base, 'Probe.json') };
 }
+const issue = (f: ReturnType<typeof fixture>, task = TASK) => studioMain(['instructions', '--root', f.root, '--task', task, '--state-dir', f.state], {}, { log: () => {} });
 const thought = (text: string) => ({ text, role: 'model', isThought: true, thinkingBudget: -1, tokenCount: 9 });
 const requestBlock = (body: unknown, fenceMark = '```') => `I will look around first.\n\n${fenceMark}crossfeed-request\n${JSON.stringify(body, null, 1)}\n${fenceMark}`;
 function conversation(chunks: unknown[], pending = '') {
@@ -70,7 +71,7 @@ test('decide acts only on a finished model answer and reads final and malformed 
 });
 
 test('a step runs real read-only operations, stages bounded results and backs up the file', async t => {
-  const f = fixture(t);
+  const f = fixture(t); await issue(f);
   fs.writeFileSync(f.file, conversation(ask([
     { id: 'a', op: 'list' }, { id: 'b', op: 'read', path: 'README.md', start_line: 1, max_lines: 10 },
     { id: 'c', op: 'search', query: 'gateway', path: 'src' }, { id: 'd', op: 'git', view: 'status' },
@@ -107,7 +108,7 @@ test('a step runs real read-only operations, stages bounded results and backs up
 });
 
 test('a step never overwrites a draft, a foreign task or a reused request id', async t => {
-  const f = fixture(t);
+  const f = fixture(t); await issue(f);
   fs.writeFileSync(f.file, conversation(ask([{ op: 'list' }]), 'my own words'));
   const original = fs.readFileSync(f.file, 'utf8');
   const draft = await step(f);
@@ -130,12 +131,12 @@ test('a step never overwrites a draft, a foreign task or a reused request id', a
 });
 
 test('dry run executes and writes nothing; a malformed block stages a correction', async t => {
-  const f = fixture(t);
+  const f = fixture(t); await issue(f);
   fs.writeFileSync(f.file, conversation(ask([{ op: 'read', path: 'README.md' }])));
   const original = fs.readFileSync(f.file, 'utf8');
   const dry = await step(f, ['--dry-run']);
   assert.equal(dry.summary.state, 'would_execute'); assert.equal(fs.readFileSync(f.file, 'utf8'), original);
-  assert.equal(fs.existsSync(path.join(f.state, 'studio', 'studio-ledger.json')), false);
+  assert.equal(JSON.stringify(JSON.parse(fs.readFileSync(path.join(f.state, 'studio', 'studio-ledger.json'), 'utf8')).sources), '{}');
   fs.writeFileSync(f.file, conversation([{ text: 'go', role: 'user' }, { text: '```crossfeed-request\n{"task": "cf-Test1234", "ops": []}\n```', role: 'model', finishReason: 'STOP' }]));
   const bad = await step(f, ['--task', TASK]);
   assert.equal(bad.summary.state, 'protocol_error');
@@ -143,7 +144,7 @@ test('dry run executes and writes nothing; a malformed block stages a correction
 });
 
 test('a turn stays inside its output budget', async t => {
-  const f = fixture(t);
+  const f = fixture(t); await issue(f);
   fs.writeFileSync(path.join(f.root, 'big.txt'), ('x'.repeat(99) + '\n').repeat(2000));
   fs.writeFileSync(f.file, conversation(ask([{ id: 'a', op: 'read', path: 'big.txt', max_lines: 2000 }, { id: 'b', op: 'read', path: 'big.txt', start_line: 300, max_lines: 2000 },
     { id: 'c', op: 'read', path: 'big.txt', start_line: 600, max_lines: 2000 }, { id: 'd', op: 'read', path: 'big.txt', start_line: 900, max_lines: 2000 }, { id: 'e', op: 'read', path: 'README.md' }])));
@@ -200,4 +201,57 @@ test('workbench_read windows long files for ChatGPT chats and keeps its old shap
   assert.equal(lineWindow('a\nb', 2, 1).text, 'b');
   assert.equal(redactCredentials('Authorization: Bearer abcdefghijklmnopqrstuvwxyz'), 'Authorization: Bearer [redacted credential]');
   assert.equal(redactCredentials('password: string'), 'password: string');
+});
+
+test('review regressions: terminal top-level blocks only, real drafts, owner-issued tasks, no silent rerun', async t => {
+  const f = fixture(t);
+  const user = { text: 'go', role: 'user' };
+  const body = JSON.stringify({ task: TASK, request: 'r1', ops: [{ op: 'list' }] });
+  assert.equal(decide(parsePrompt(conversation([user, { text: '```crossfeed-request\n' + body + '\n```\nThen I will continue.', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
+  assert.equal(decide(parsePrompt(conversation([user, { text: 'Example:\n````markdown\n```crossfeed-request\n' + body + '\n```\n````', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
+  assert.equal(decide(parsePrompt(conversation([user, { text: 'Example:\n```\nopen\n```crossfeed-request\n' + body + '\n```', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
+  assert.equal(parsePrompt(conversation([], ' ')).pendingEmpty, false);
+  const attachment = JSON.parse(conversation([])); attachment.chunkedPrompt.pendingInputs = [{ role: 'user', driveImage: { id: 'x' } }];
+  assert.equal(parsePrompt(JSON.stringify(attachment)).pendingEmpty, false);
+  assert.equal(parsePrompt(conversation([])).pendingEmpty, true);
+
+  // A task the owner never issued does not bind the conversation.
+  fs.writeFileSync(f.file, conversation(ask([{ op: 'list' }], 'r1', 'cf-Foreign123')));
+  const foreign = await step(f);
+  assert.equal(foreign.summary.state, 'refused'); assert.match(foreign.summary.error, /not issued/);
+  assert.equal(pendingOf(f.file), '');
+
+  // An interrupted claim never reruns by itself.
+  await issue(f);
+  fs.writeFileSync(f.file, conversation(ask([{ op: 'list' }])));
+  const ledgerFile = path.join(f.state, 'studio', 'studio-ledger.json');
+  const prompt = parsePrompt(fs.readFileSync(f.file, 'utf8'));
+  const ledger = JSON.parse(fs.readFileSync(ledgerFile, 'utf8'));
+  const turn = prompt.turns.at(-1)!;
+  const { createHash } = await import('node:crypto');
+  ledger.sources['file:' + fs.realpathSync(f.file)] = { task: TASK, requests: { r1: { turn: createHash('sha256').update(`${turn.index}\0${turn.text}`).digest('hex'), message: '', at: 'x', state: 'claimed' } } };
+  fs.writeFileSync(ledgerFile, JSON.stringify(ledger), { mode: 0o600 });
+  const interrupted = await step(f);
+  assert.equal(interrupted.summary.state, 'refused'); assert.match(interrupted.summary.error, /never finished/);
+
+  // A held lock from a live process stops a second step.
+  fs.writeFileSync(path.join(f.state, 'studio', 'studio.lock'), String(process.pid), { mode: 0o600 });
+  await assert.rejects(step(f), /Another studio step is running/);
+  fs.writeFileSync(path.join(f.state, 'studio', 'studio.lock'), '999999', { mode: 0o600 });
+  assert.equal((await step(f)).summary.state, 'refused');
+  assert.equal(fs.existsSync(path.join(f.state, 'studio', 'studio.lock')), false);
+});
+
+test('review regressions: key interiors stay hidden in windows and oversized fields are refused', async t => {
+  const f = fixture(t); await issue(f);
+  const pem = ['-----BEGIN PRIVATE KEY-----', ...Array.from({ length: 6 }, (_, i) => 'MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA' + i), '-----END PRIVATE KEY-----'].join('\n');
+  fs.writeFileSync(path.join(f.root, 'src', 'fixture.txt'), 'line one\n' + pem + '\nafter\n');
+  fs.writeFileSync(f.file, conversation(ask([{ id: 'a', op: 'read', path: 'src/fixture.txt', start_line: 4, max_lines: 3 }, { id: 'b', op: 'read', path: 'src/fixture.txt', start_line: 9, max_lines: 5 }])));
+  await step(f);
+  const message = pendingOf(f.file);
+  assert.doesNotMatch(message, /MIIBVQ/);
+  assert.match(message, /### a · read src\/fixture\.txt · lines 4-6 of 10[\s\S]*\[redacted private key\]\n\[redacted private key\]/);
+  assert.match(message, /### b · read src\/fixture\.txt · lines 9-10 of 10 · ok\n```text\n\[redacted private key\]\nafter\n```/);
+  assert.throws(() => validateRequest({ task: TASK, request: 'r2', ops: [{ op: 'x'.repeat(110000) }] }), /op name/);
+  assert.throws(() => validateRequest({ task: TASK, request: 'r2', ops: [{ op: 'read', path: 'p'.repeat(2000) }] }), /1024/);
 });

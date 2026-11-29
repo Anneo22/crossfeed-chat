@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { Workbench } from './workbench.ts';
+import { Workbench, lineWindow } from './workbench.ts';
 import { check, Fault, object, privateDirectory } from './security.ts';
 
 export const REQUEST_FENCE = 'crossfeed-request', FINAL_FENCE = 'crossfeed-final', RESULT_HEADER = 'crossfeed-results';
@@ -14,7 +14,7 @@ export interface StudioLimits { opBytes: number; turnBytes: number; maxOps: numb
 export const DEFAULT_LIMITS: StudioLimits = { opBytes: 24 * 1024, turnBytes: 96 * 1024, maxOps: 12, readLines: 400 };
 
 export interface StudioTurn { index: number; role: 'user' | 'model'; text: string; finishReason?: string }
-export interface StudioPrompt { data: Record<string, any>; turns: StudioTurn[]; pending: string; indent: number; newline: boolean }
+export interface StudioPrompt { data: Record<string, any>; turns: StudioTurn[]; pending: string; pendingEmpty: boolean; indent: number; newline: boolean }
 export interface StudioOp { id: string; op: string; path?: string; query?: string; start_line?: number; max_lines?: number; view?: string; staged?: boolean }
 export interface StudioRequest { task: string; request: string; ops: StudioOp[] }
 export type Decision =
@@ -41,8 +41,11 @@ export function parsePrompt(source: string): StudioPrompt {
   });
   const pendingInputs = data.chunkedPrompt.pendingInputs;
   const pending = Array.isArray(pendingInputs) ? pendingInputs.map((input: unknown) => object(input) && typeof input.text === 'string' ? input.text : '').join('') : '';
+  // Only the shapes AI Studio uses for an empty composer count as empty; attachments or unknown fields are a draft.
+  const pendingEmpty = pendingInputs === undefined || Array.isArray(pendingInputs) && pendingInputs.every((input: unknown) =>
+    object(input) && Object.keys(input).every(key => key === 'text' || key === 'role') && (input.text === undefined || input.text === '') && (input.role === undefined || input.role === 'user'));
   const indent = /^\{\r?\n( +)"/.exec(source)?.[1].length ?? 0;
-  return { data, turns, pending, indent, newline: source.endsWith('\n') };
+  return { data, turns, pending, pendingEmpty, indent, newline: source.endsWith('\n') };
 }
 
 /** Writes the results message as the only pending user input and leaves every other field as it was. */
@@ -52,11 +55,15 @@ export function withPending(prompt: StudioPrompt, message: string) {
   return JSON.stringify(data, null, prompt.indent || undefined) + (prompt.newline ? '\n' : '');
 }
 
-function fenced(text: string) {
-  const blocks: { kind: string; body: string }[] = [];
-  const pattern = /^[ \t]*(`{3,})[ \t]*(crossfeed-request|crossfeed-final)[^\n]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$/gm;
-  for (const match of text.matchAll(pattern)) blocks.push({ kind: match[2], body: match[3] });
-  return blocks;
+/** The protocol block that ends the answer, at top level. A block quoted mid-answer or inside another fence is ignored. */
+function terminalBlock(text: string) {
+  const trimmed = text.trimEnd();
+  const match = /(?:^|\n)[ \t]*(`{3,})[ \t]*(crossfeed-request|crossfeed-final)[ \t]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$/.exec(trimmed);
+  if (!match) return undefined;
+  const before = trimmed.slice(0, match.index), opener = match[1];
+  if (match[3].split('\n').some(line => new RegExp(`^[ \\t]*${opener}(?!\`)`).test(line))) return undefined;
+  if ((before.match(/^[ \t]*`{3,}/gm) ?? []).length % 2 === 1) return undefined;
+  return { kind: match[2], body: match[3] };
 }
 
 export function validateRequest(value: unknown, maxOps = DEFAULT_LIMITS.maxOps): StudioRequest {
@@ -65,11 +72,11 @@ export function validateRequest(value: unknown, maxOps = DEFAULT_LIMITS.maxOps):
   check(typeof value.request === 'string' && ID.test(value.request), 'request must be a new short id such as r1 (letters, digits, dot, dash, underscore)');
   check(Array.isArray(value.ops) && value.ops.length >= 1 && value.ops.length <= maxOps, `ops must list 1 to ${maxOps} operations`);
   const ops = value.ops.map((raw: unknown, index: number) => {
-    check(object(raw) && typeof raw.op === 'string', `ops[${index}] needs an op name`);
+    check(object(raw) && typeof raw.op === 'string' && /^[a-z_]{1,32}$/.test(raw.op), `ops[${index}] needs an op name (lowercase letters, at most 32)`);
     const id = raw.id === undefined ? String(index + 1) : raw.id;
     check(typeof id === 'string' && ID.test(id), `ops[${index}].id must be a short id`);
     const op: StudioOp = { id, op: raw.op };
-    for (const key of ['path', 'query', 'view'] as const) if (raw[key] !== undefined) { check(typeof raw[key] === 'string' && raw[key].length <= 4096, `ops[${index}].${key} must be text`); op[key] = raw[key]; }
+    for (const key of ['path', 'query', 'view'] as const) if (raw[key] !== undefined) { check(typeof raw[key] === 'string' && raw[key].length <= 1024, `ops[${index}].${key} must be text of at most 1024 characters`); op[key] = raw[key]; }
     for (const key of ['start_line', 'max_lines'] as const) if (raw[key] !== undefined) { check(Number.isInteger(raw[key]), `ops[${index}].${key} must be a whole number`); op[key] = raw[key] as number; }
     if (raw.staged !== undefined) { check(typeof raw.staged === 'boolean', `ops[${index}].staged must be true or false`); op.staged = raw.staged; }
     return op;
@@ -84,7 +91,7 @@ export function decide(prompt: StudioPrompt, maxOps = DEFAULT_LIMITS.maxOps): De
   if (!turn) return { state: 'empty' };
   if (turn.role !== 'model') return { state: 'awaiting_model' };
   if (turn.finishReason !== 'STOP') return { state: 'unfinished' };
-  const block = fenced(turn.text).at(-1);
+  const block = terminalBlock(turn.text);
   if (!block) return { state: 'no_request' };
   if (block.kind === FINAL_FENCE) return { state: 'final', text: block.body.trim(), turn };
   try { return { state: 'request', request: validateRequest(JSON.parse(block.body), maxOps), turn }; }
@@ -94,7 +101,7 @@ export function decide(prompt: StudioPrompt, maxOps = DEFAULT_LIMITS.maxOps): De
 // High-precision credential shapes only: source code keeps its ordinary words such as "password:".
 export function redactCredentials(text: string) {
   return text
-    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '[redacted private key]')
+    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, block => block.replace(/[^\n]+/g, '[redacted private key]'))
     .replace(/\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g, '[redacted credential]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/g, 'Bearer [redacted credential]');
 }
@@ -123,8 +130,12 @@ export async function execute(request: StudioRequest, bench: Workbench, limits: 
       } else if (op.op === 'read') {
         check(op.path, 'read needs a path');
         const max = Math.min(op.max_lines ?? limits.readLines, limits.readLines * 5);
-        const result = await bench.call('workbench_read', { root, path: op.path, start_line: op.start_line ?? 1, max_lines: max }, { client: 'studio' });
-        body = result.text; window = { start: result.start_line!, total: result.total_lines! };
+        check(op.start_line === undefined || op.start_line >= 1, 'start_line must be 1 or more');
+        check(max >= 1, 'max_lines must be 1 or more');
+        // Redact the whole file before windowing, so a window cannot start inside a key block.
+        const whole = await bench.call('workbench_read', { root, path: op.path }, { client: 'studio' });
+        const result = lineWindow(redactCredentials(whole.text), op.start_line ?? 1, max);
+        body = result.text; window = { start: result.start_line, total: result.total_lines };
       } else if (op.op === 'search') {
         check(op.query, 'search needs a query (a literal string)');
         const result = await bench.call('workbench_search', { root, query: op.query, ...(op.path && op.path !== '.' ? { path: op.path } : {}) }, { client: 'studio' });
@@ -156,7 +167,12 @@ export async function execute(request: StudioRequest, bench: Workbench, limits: 
 }
 
 const fence = (body: string) => '`'.repeat(Math.max(3, ...[...body.matchAll(/`+/g)].map(match => match[0].length + 1)));
-export function resultsMessage(request: Pick<StudioRequest, 'task' | 'request'>, outcomes: Outcome[]) {
+export function resultsMessage(request: Pick<StudioRequest, 'task' | 'request'>, outcomes: Outcome[], limits: StudioLimits = DEFAULT_LIMITS) {
+  const message = redactCredentials(renderResults(request, outcomes));
+  // Titles and notes echo request fields; the whole message, not only bodies, stays inside the cap.
+  return Buffer.byteLength(message) <= limits.turnBytes + 16 * 1024 ? message : protocolErrorMessage(request.task, 'the results would exceed the turn limit; ask for fewer or smaller operations');
+}
+function renderResults(request: Pick<StudioRequest, 'task' | 'request'>, outcomes: Outcome[]) {
   const sections = outcomes.map(outcome => {
     const head = `### ${outcome.id} · ${outcome.title} · ${outcome.ok ? 'ok' : 'not run'}${outcome.note ? `\n${outcome.note}` : ''}`;
     if (!outcome.ok) return head;
@@ -205,21 +221,40 @@ Rules:
 }
 
 // ---- Ledger: one record per executed request, so a re-read file never runs a request twice.
-interface LedgerEntry { turn: string; message: string; at: string }
+interface LedgerEntry { turn: string; message: string; at: string; state?: 'claimed' | 'done' }
 interface LedgerSource { task: string; requests: Record<string, LedgerEntry> }
 export class StudioLedger {
-  declare file: string; declare sources: Record<string, LedgerSource>;
+  declare file: string; declare lockFile: string; declare sources: Record<string, LedgerSource>; declare issued: Record<string, string>;
   constructor(directory: string) {
     privateDirectory(directory);
-    this.file = path.join(directory, 'studio-ledger.json');
-    this.sources = {};
-    try { const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8')); if (object(parsed) && object(parsed.sources)) this.sources = parsed.sources as Record<string, LedgerSource>; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Fault(500, 'studio_ledger', 'Studio ledger is unreadable; move it aside to start over'); }
+    this.file = path.join(directory, 'studio-ledger.json'); this.lockFile = path.join(directory, 'studio.lock');
+    this.sources = {}; this.issued = {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      if (object(parsed) && object(parsed.sources)) this.sources = parsed.sources as Record<string, LedgerSource>;
+      if (object(parsed) && object(parsed.issued)) this.issued = parsed.issued as Record<string, string>;
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Fault(500, 'studio_ledger', 'Studio ledger is unreadable; move it aside to start over'); }
   }
   save() {
     const temporary = `${this.file}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify({ sources: this.sources }), { mode: 0o600, flag: 'wx' });
-    fs.renameSync(temporary, this.file);
+    try { fs.writeFileSync(temporary, JSON.stringify({ sources: this.sources, issued: this.issued }), { mode: 0o600, flag: 'wx' }); const fd = fs.openSync(temporary, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(temporary, this.file); }
+    finally { fs.rmSync(temporary, { force: true }); }
+  }
+  /** One step at a time per state directory. A lock left by a dead process is taken over. */
+  static lock(directory: string) {
+    privateDirectory(directory);
+    const file = path.join(directory, 'studio.lock');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { fs.writeFileSync(file, String(process.pid), { mode: 0o600, flag: 'wx' }); return () => fs.rmSync(file, { force: true }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const holder = Number(fs.readFileSync(file, 'utf8'));
+        let alive = false; try { process.kill(holder, 0); alive = true; } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
+        check(!(alive && Number.isInteger(holder) && holder > 0), 'Another studio step is running; wait for it to finish', 409, 'studio_busy');
+        fs.rmSync(file, { force: true });
+      }
+    }
+    throw new Fault(409, 'studio_busy', 'Another studio step is running; wait for it to finish');
   }
 }
 
@@ -234,26 +269,31 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
   const turnDigest = digest(`${decision.turn.index}\0${decision.turn.text}`);
   const task = decision.state === 'request' ? decision.request.task : bound;
   if (!task) return { state: 'refused', error: 'The request has no valid task id and this conversation is not bound to a task; pass --task' };
+  // The owner, not the model, authorizes a task: it must come from studio instructions on this host or from --task.
+  if (!bound && !ledger.issued[task]) return { state: 'refused', task, error: `Task ${task} was not issued by studio instructions here; pass --task ${task} if you started it` };
   if (bound && task !== bound) return { state: 'refused', task: bound, error: `The request names task ${task}, but this conversation is bound to ${bound}` };
   const source = ledger.sources[sourceKey] ?? { task, requests: {} };
   const requestId = decision.state === 'request' ? decision.request.request : `protocol-error-${turnDigest.slice(0, 12)}`;
   const seen = source.requests[requestId];
   if (seen && seen.turn === turnDigest) {
+    if (seen.state === 'claimed') return { state: 'refused', task, request: requestId, error: `Request ${requestId} started earlier but never finished; nothing reruns automatically. Ask Gemini for a new request id` };
     if (prompt.pending === seen.message) return { state: 'already_staged', task, request: requestId };
-    if (prompt.pending.trim()) return { state: 'refused', task, request: requestId, error: 'The composer already holds other text; clear it or submit it first' };
+    if (!prompt.pendingEmpty) return { state: 'refused', task, request: requestId, error: 'The composer already holds other text; clear it or submit it first' };
     return { state: 'restage', task, request: requestId, message: seen.message };
   }
-  if (prompt.pending.trim()) return { state: 'refused', task, request: requestId, error: 'The composer already holds other text; clear it or submit it first' };
+  if (!prompt.pendingEmpty) return { state: 'refused', task, request: requestId, error: 'The composer already holds other text; clear it or submit it first' };
   let message: string, ops: StepPlan['ops'];
   if (seen) message = protocolErrorMessage(task, `request id ${requestId} was already used; use a new id`);
   else if (decision.state === 'invalid') message = protocolErrorMessage(task, decision.error);
   else {
     if (options.dryRun) return { state: 'would_execute', task, request: requestId, ops: decision.request.ops.map(op => ({ id: op.id, op: op.op, ok: (OPS as readonly string[]).includes(op.op) })) };
+    // Claim durably before running, so a crash cannot lead to a silent second run.
+    source.requests[requestId] = { turn: turnDigest, message: '', at: new Date().toISOString(), state: 'claimed' }; ledger.sources[sourceKey] = source; ledger.save();
     const outcomes = await execute(decision.request, bench(), limits);
-    message = resultsMessage(decision.request, outcomes); ops = outcomes.map(({ id, op, ok }) => ({ id, op, ok }));
+    message = resultsMessage(decision.request, outcomes, limits); ops = outcomes.map(({ id, op, ok }) => ({ id, op, ok }));
   }
   const key = seen ? `${requestId}~${turnDigest.slice(0, 12)}` : requestId;
-  if (!options.dryRun) { source.requests[key] = { turn: turnDigest, message, at: new Date().toISOString() }; ledger.sources[sourceKey] = source; ledger.save(); }
+  if (!options.dryRun) { source.requests[key] = { turn: turnDigest, message, at: new Date().toISOString(), state: 'done' }; ledger.sources[sourceKey] = source; ledger.save(); }
   return { state: decision.state === 'invalid' || seen ? 'protocol_error' : 'staged', task, request: requestId, message, ops };
 }
 
@@ -265,6 +305,9 @@ export function writeLocal(file: string, before: string, next: string, backups: 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   fs.writeFileSync(path.join(backups, `${stamp}-${path.basename(file)}`), before, { mode: 0o600, flag: 'wx' });
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.crossfeed-${process.pid}.tmp`);
-  fs.writeFileSync(temporary, next, { mode: fs.statSync(file).mode & 0o777, flag: 'wx' });
-  fs.renameSync(temporary, file);
+  try {
+    fs.writeFileSync(temporary, next, { mode: fs.statSync(file).mode & 0o777, flag: 'wx' });
+    check(fs.readFileSync(file, 'utf8') === before, 'The conversation file changed while Crossfeed worked; nothing was written. Run the step again', 409, 'studio_conflict');
+    fs.renameSync(temporary, file);
+  } finally { fs.rmSync(temporary, { force: true }); }
 }
