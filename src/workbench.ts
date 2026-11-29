@@ -37,12 +37,22 @@ function gitSync(root: string, args: string[]): string {
 interface WorkbenchRoot { id: string; path: string; commands: Record<string, string[]>; inode: number; device: number }
 interface BackgroundJob { id: string; client: string; state: string; started_at: number; output: string; bytes: number; abort: AbortController; done?: Promise<void>; finished_at?: number; exit_code?: number | null; stopped?: string | null }
 interface WorkbenchOptions { roots?: string[]; directory: string; commands?: Record<string, Record<string, string[]>>; shell?: boolean | 'sandboxed' | 'full'; network?: boolean; guardSettings?: string }
-interface WorkbenchArgs { root: string; path: string; query: string; job_id: string; cancel?: boolean; before: string; after: string; timeout_seconds?: number; command: string; shell?: string; view?: string; staged?: boolean }
+/** One window of a text file: whole lines from start_line (1-based), at most max_lines of them. */
+export function lineWindow(text: string, startLine: unknown = 1, maxLines: unknown = 5000) {
+  check(Number.isInteger(startLine) && (startLine as number) >= 1, 'start_line must be a whole number from 1');
+  check(Number.isInteger(maxLines) && (maxLines as number) >= 1 && (maxLines as number) <= 5000, 'max_lines must be a whole number from 1 to 5000');
+  const lines = text.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  const total = text === '' ? 0 : lines.length, start = startLine as number, end = Math.min(total, start + (maxLines as number) - 1);
+  const window = start > total ? '' : lines.slice(start - 1, end).join('\n') + (end < total || text.endsWith('\n') ? '\n' : '');
+  return { text: window, start_line: start, end_line: start > total ? start - 1 : end, total_lines: total, ...(end < total && start <= total ? { next_start_line: end + 1 } : {}) };
+}
+interface WorkbenchArgs { start_line?: number; max_lines?: number; root: string; path: string; query: string; job_id: string; cancel?: boolean; before: string; after: string; timeout_seconds?: number; command: string; shell?: string; view?: string; staged?: boolean }
 interface ExecuteOptions { env?: Record<string, string | undefined>; signal?: AbortSignal; input?: string; timeout?: number; outputLimit?: number; tail?: boolean; onStart?: () => void; onProgress?: (output: string, bytes: number) => void }
 export interface WorkbenchResults {
   workbench_roots: {roots: {root: string; path: string; commands: string[]}[]; shell: boolean | 'sandboxed' | 'full'; network: boolean; guards: number; sandbox: string};
   workbench_list: {files: string[]; truncated: boolean};
-  workbench_read: {path: string; text: string};
+  workbench_read: {path: string; text: string; start_line?: number; end_line?: number; total_lines?: number; next_start_line?: number};
   workbench_search: {matches: {path: string; line: number; text: string}[]; truncated: boolean};
   workbench_apply_patch: {path: string; edited: boolean};
   workbench_git: {status?: {status: string; path: string; previous?: string}[]; diff?: string; truncated: boolean};
@@ -95,7 +105,7 @@ export class Workbench {
     this.tools = [
       { name: 'workbench_roots', description: 'Lists enabled local working folders, their root identifiers, allowed command names, and command permissions.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: annotations(true) },
       { name: 'workbench_list', description: 'Lists regular files in a local worktree. Symlinks, git internals and credential-shaped paths are excluded. Returns at most 2000 paths.', inputSchema: schema({ root: rootProperty, path: pathProperty }), annotations: annotations(true) },
-      { name: 'workbench_read', description: 'Reads a UTF-8 text file in a local worktree, up to 256 KiB. Credential-shaped files, symlinks and hardlinks are refused.', inputSchema: { ...schema({ root: rootProperty, path: pathProperty }), required: ['root', 'path'] }, annotations: annotations(true) },
+      { name: 'workbench_read', description: 'Reads a UTF-8 text file in a local worktree, up to 256 KiB. Credential-shaped files, symlinks and hardlinks are refused. Pass start_line and max_lines to read only a window of a long file; the result then gives start_line, end_line, total_lines and next_start_line.', inputSchema: { ...schema({ root: rootProperty, path: pathProperty, start_line: { type: 'integer', minimum: 1, description: 'First line to return, counting from 1.' }, max_lines: { type: 'integer', minimum: 1, maximum: 5000, description: 'Most lines to return.' } }), required: ['root', 'path'] }, annotations: annotations(true) },
       { name: 'workbench_search', description: 'Searches text files for a literal string in a local worktree. Returns matching paths, line numbers and bounded excerpts.', inputSchema: { ...schema({ root: rootProperty, path: pathProperty, query: { type: 'string', maxLength: 1024 } }), required: ['root', 'query'] }, annotations: annotations(true) },
       { name: 'workbench_apply_patch', description: 'Applies an exact text edit to one file in a local worktree. The before text must occur exactly once. Empty before creates a new file; existing files are never overwritten by creation. Returns the edited path.', inputSchema: { ...schema({ root: rootProperty, path: pathProperty, before: { type: 'string', maxLength: FILE_BYTES }, after: { type: 'string', maxLength: FILE_BYTES } }), required: ['root', 'path', 'before', 'after'] }, annotations: annotations(false, true) },
       { name: 'workbench_run', description: `Runs a named, fixed-argument command from the root's allowlist. ${this.fullShell ? 'Full shell commands run with host user permissions and network access, after every registered Bash guard allows them. Roots select the starting folder, not a filesystem boundary.' : `Commands use a macOS filesystem sandbox. ${shell ? 'Arbitrary shell input is enabled.' : 'Arbitrary shell input is disabled.'} ${this.network ? 'Network access is enabled.' : 'Network access is denied.'}`} Calls are limited to 20 seconds including guards and 64 KiB of command output; cancellation, timeout or excess output terminates tracked descendants.`, inputSchema: schema({ root: rootProperty, command: { type: 'string' }, ...(shell ? { shell: { type: 'string', maxLength: 8192 } } : {}) }), annotations: annotations(false, true, this.network) },
@@ -194,7 +204,11 @@ export class Workbench {
         for (const file of all) { bytes += Buffer.byteLength(JSON.stringify(file)) + 1; if (files.length === 2000 || bytes > OUTPUT_BYTES) break; files.push(file); }
         return { files, truncated: files.length < all.length };
       }
-      if (name === 'workbench_read') return { path: args.path, text: this.readAt(root.path, args.path) };
+      if (name === 'workbench_read') {
+        const text = this.readAt(root.path, args.path);
+        if (args.start_line === undefined && args.max_lines === undefined) return { path: args.path, text };
+        return { path: args.path, ...lineWindow(text, args.start_line, args.max_lines) };
+      }
       if (name === 'workbench_search') {
         bounded(args.query, 1024); const matches = []; let bytes = 0;
         for (const file of this.walk(root.path, args.path)) {

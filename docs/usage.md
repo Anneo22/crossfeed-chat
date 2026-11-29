@@ -275,7 +275,45 @@ These guards inspect the submitted shell text. They can catch the actions their 
 
 Every full command receives a private audit record in `workbench.jsonl`: a unique command identifier, a SHA-256 digest of its exact shell input, each guard's verdict and exit status, and execution or refusal outcome. Raw commands, guard reasons and output are omitted because they may contain credentials. The digest lets you correlate a known command with its verdict without saving its text. Audit writes must succeed before execution; the log is local evidence, not tamper-proof storage.
 
-File tools reject symlinks, hardlinks, traversal, git internals, dotenv files and credential-shaped paths. Exact edits require one occurrence of the supplied `before` text; an empty `before` creates a new file only. Reads accept UTF-8 text up to 256 KiB. List, search and git responses are bounded. Each call gets a private local audit entry in `workbench.jsonl`, containing the tool, client, root identifier, time and outcome, without contents or command output. Credential refusal is based on filenames; ordinary source files are not scanned for embedded secrets. Use a worktree intended for the chat, with one writer at a time.
+File tools reject symlinks, hardlinks, traversal, git internals, dotenv files and credential-shaped paths. Exact edits require one occurrence of the supplied `before` text; an empty `before` creates a new file only. Reads accept UTF-8 text up to 256 KiB. Pass `start_line` and `max_lines` (at most 5000) to `workbench_read` to get one window of a long file instead of all of it; the result then also gives `start_line`, `end_line`, `total_lines` and, when more follows, `next_start_line`. Without them a read returns the whole file as before. List, search and git responses are bounded. Each call gets a private local audit entry in `workbench.jsonl`, containing the tool, client, root identifier, time and outcome, without contents or command output. Credential refusal is based on filenames; ordinary source files are not scanned for embedded secrets. Use a worktree intended for the chat, with one writer at a time.
+
+## Google AI Studio chats (phase 1)
+
+A Gemini chat in [Google AI Studio](https://aistudio.google.com/) can read a local repository a little at a time, without uploading it. AI Studio has no custom connectors, so the exchange runs through the conversation file that AI Studio saves to your Google Drive: Gemini ends its answer with a `crossfeed-request` block, Crossfeed runs those operations on your computer and writes the real results into the conversation's composer, and you reopen the chat and press Run.
+
+Phase 1 is deliberately read-only and manual: Gemini can list, read windows of, search, and see `git status`/`diff` of one repository. It cannot edit or run anything, and Crossfeed never presses Run.
+
+1. Print the instructions for a new task and paste them into a new AI Studio chat (as the system instruction, or at the top of your first message), followed by your question:
+
+   ```sh
+   node src/cli.ts studio instructions --root /path/to/repo
+   ```
+
+2. Press Run. When Gemini has answered, find the conversation's Drive file id (it is also the last part of the chat's address, `aistudio.google.com/prompts/<id>`):
+
+   ```sh
+   node src/cli.ts studio list --name "chat title"
+   ```
+
+3. Run one step. It reads the saved conversation; if Gemini's last finished answer holds a request, it runs it on `--root` and stages the results:
+
+   ```sh
+   node src/cli.ts studio step --root /path/to/repo --drive <file-id>
+   ```
+
+4. Reload the chat in AI Studio, check that the composer starts with `crossfeed-results task=…`, and press Run. Repeat steps 3 and 4 until Gemini answers with a `crossfeed-final` block.
+
+Drive access goes through the Google Workspace CLI, `gws` (Homebrew `googleworkspace-cli`; not an officially supported Google product), signed in to the same Google account as AI Studio; Crossfeed never handles the OAuth credentials. `--file PATH` works on a downloaded conversation file instead. `--dry-run` reports what would run without running or writing anything, and `--print` also prints the staged message.
+
+What each step guarantees:
+
+- It acts only on a finished answer (`finishReason` `STOP`), ignores Gemini's thoughts, and never treats Gemini's words as facts about the repository.
+- A request runs once. Its id is recorded in the private `studio/studio-ledger.json` under the state directory, so reading the same save again does nothing, and a cleared composer gets the recorded results back without running anything again. A reused request id or a malformed block gets a correction message instead.
+- A conversation is bound to the task id of its first request; a request naming another task is refused.
+- It never overwrites text already in the composer, and it writes only if the file still has the version it read. A copy of the file is kept in `studio/backups/` before every write.
+- Results are bounded: up to 12 operations per request, about 24 KiB per operation and 96 KiB per turn, and reads of 400 lines by default with the next `start_line` given. The workbench's file rules apply (no symlinks, git internals, dotenv or credential-shaped files), and credential-shaped strings such as API keys and private keys are replaced with `[redacted credential]`.
+
+AI Studio is a Google service with its own terms. Google's [Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms) say that free AI Studio use is an Unpaid Service whose prompts and answers Google may use to improve its products, with human review; from the European Economic Area, Switzerland and the UK, the paid-service data terms apply instead (checked 29 November 2026). Send only repositories you are allowed to share under the terms that apply to your account.
 
 ## Local MCP bridge
 

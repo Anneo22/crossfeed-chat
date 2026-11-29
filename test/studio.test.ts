@@ -1,0 +1,203 @@
+import { tempPrefix } from './temp.ts';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { decide, parsePrompt, redactCredentials, withPending, validateRequest } from '../src/studio.ts';
+import { DriveSource, PROMPT_MIME } from '../src/studio-drive.ts';
+import { studioMain } from '../src/studio-cli.ts';
+import { main } from '../src/cli.ts';
+import { Workbench, lineWindow } from '../src/workbench.ts';
+
+const TASK = 'cf-Test1234';
+const fakeKey = 'sk-' + 'A'.repeat(40);
+function fixture(t: import('node:test').TestContext) {
+  const base = fs.mkdtempSync(tempPrefix('crossfeed-studio-'));
+  const root = path.join(base, 'repo'), state = path.join(base, 'state');
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true }); fs.mkdirSync(state, { mode: 0o700 });
+  fs.writeFileSync(path.join(root, 'README.md'), Array.from({ length: 30 }, (_, i) => `readme line ${i + 1}`).join('\n') + '\n');
+  fs.writeFileSync(path.join(root, 'src', 'app.ts'), `export const gateway = 1;\nconst key = "${fakeKey}";\n`);
+  fs.writeFileSync(path.join(root, '.env'), 'SECRET=1\n');
+  assert.equal(spawnSync('/usr/bin/git', ['init', '-q', root]).status, 0);
+  assert.equal(spawnSync('/usr/bin/git', ['-C', root, 'add', 'README.md', 'src/app.ts']).status, 0);
+  assert.equal(spawnSync('/usr/bin/git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'Fixture']).status, 0);
+  fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'export {};\n');
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  return { base, root, state, file: path.join(base, 'Probe.json') };
+}
+const thought = (text: string) => ({ text, role: 'model', isThought: true, thinkingBudget: -1, tokenCount: 9 });
+const requestBlock = (body: unknown, fenceMark = '```') => `I will look around first.\n\n${fenceMark}crossfeed-request\n${JSON.stringify(body, null, 1)}\n${fenceMark}`;
+function conversation(chunks: unknown[], pending = '') {
+  return JSON.stringify({ runSettings: { model: 'models/gemini-test', thinkingBudget: -1, temperature: 1 }, systemInstruction: { text: 'instructions' },
+    chunkedPrompt: { chunks, pendingInputs: [{ text: pending, role: 'user' }] } }, null, 2);
+}
+const ask = (ops: unknown[], request = 'r1', task = TASK) => [{ text: 'Review the repo', role: 'user', tokenCount: 3 }, thought('thinking about it'),
+  { text: requestBlock({ task, request, ops }), role: 'model', finishReason: 'STOP', tokenCount: 40 }];
+const step = (f: ReturnType<typeof fixture>, extra: string[] = []) => {
+  const logs: string[] = [];
+  return studioMain(['step', '--root', f.root, '--file', f.file, '--state-dir', f.state, ...extra], {}, { log: message => logs.push(message) }).then(summary => ({ summary: summary as any, logs }));
+};
+const pendingOf = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8')).chunkedPrompt.pendingInputs[0].text as string;
+
+test('parsePrompt skips thoughts, reads parts and keeps the file layout', () => {
+  const source = conversation([{ text: 'hi', role: 'user' }, thought('secret plan'),
+    { role: 'model', finishReason: 'STOP', parts: [{ text: 'thinking', thought: true }, { text: 'Hello' }, { text: ' there' }] }], 'draft') + '\n';
+  const prompt = parsePrompt(source);
+  assert.deepEqual(prompt.turns.map(turn => [turn.role, turn.text]), [['user', 'hi'], ['model', 'Hello there']]);
+  assert.equal(prompt.pending, 'draft');
+  const next = JSON.parse(withPending(prompt, 'results'));
+  assert.deepEqual(next.chunkedPrompt.pendingInputs, [{ text: 'results', role: 'user' }]);
+  assert.deepEqual(next.runSettings, JSON.parse(source).runSettings);
+  assert.deepEqual(next.chunkedPrompt.chunks, JSON.parse(source).chunkedPrompt.chunks);
+  assert.ok(withPending(prompt, 'x').startsWith('{\n  "runSettings"') && withPending(prompt, 'x').endsWith('}\n'));
+  assert.throws(() => parsePrompt('{"chunks": []}'), /chunkedPrompt/);
+});
+
+test('decide acts only on a finished model answer and reads final and malformed blocks', () => {
+  const user = { text: 'go', role: 'user' };
+  assert.equal(decide(parsePrompt(conversation([]))).state, 'empty');
+  assert.equal(decide(parsePrompt(conversation([user]))).state, 'awaiting_model');
+  assert.equal(decide(parsePrompt(conversation([user, { text: requestBlock({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }), role: 'model' }]))).state, 'unfinished');
+  assert.equal(decide(parsePrompt(conversation([user, { text: 'Just chatting', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
+  const final = decide(parsePrompt(conversation([user, { text: 'Done.\n```crossfeed-final\nThe plan.\n```', role: 'model', finishReason: 'STOP' }])));
+  assert.deepEqual([final.state, final.state === 'final' && final.text], ['final', 'The plan.']);
+  assert.equal(decide(parsePrompt(conversation([user, { text: '```crossfeed-request\n{not json\n```', role: 'model', finishReason: 'STOP' }]))).state, 'invalid');
+  const four = decide(parsePrompt(conversation([user, { text: requestBlock({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'a' }] }, '````'), role: 'model', finishReason: 'STOP' }])));
+  assert.equal(four.state, 'request');
+  assert.throws(() => validateRequest({ task: 'nope', request: 'r1', ops: [{ op: 'list' }] }), /task/);
+  assert.throws(() => validateRequest({ task: TASK, request: 'r1', ops: [{ op: 'list', id: 'a' }, { op: 'list', id: 'a' }] }), /unique/);
+});
+
+test('a step runs real read-only operations, stages bounded results and backs up the file', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.file, conversation(ask([
+    { id: 'a', op: 'list' }, { id: 'b', op: 'read', path: 'README.md', start_line: 1, max_lines: 10 },
+    { id: 'c', op: 'search', query: 'gateway', path: 'src' }, { id: 'd', op: 'git', view: 'status' },
+    { id: 'e', op: 'read', path: '.env' }, { id: 'f', op: 'run', path: 'rm -rf /' }, { id: 'g', op: 'read', path: '../outside' },
+    { id: 'h', op: 'read', path: 'src/app.ts' },
+  ])));
+  const original = fs.readFileSync(f.file, 'utf8');
+  const { summary } = await step(f);
+  assert.equal(summary.state, 'staged'); assert.equal(summary.written, true);
+  assert.deepEqual(summary.ops.map((op: any) => [op.id, op.ok]), [['a', true], ['b', true], ['c', true], ['d', true], ['e', false], ['f', false], ['g', false], ['h', true]]);
+  const message = pendingOf(f.file);
+  assert.match(message, /^crossfeed-results task=cf-Test1234 request=r1 ops=8\n/);
+  assert.match(message, /### a · list \. · 3 files[\s\S]*README\.md\nsrc\/app\.ts\nsrc\/new\.ts/);
+  assert.match(message, /### b · read README\.md · lines 1-10 of 30 · ok\nmore lines: read again with start_line 11\n```text\nreadme line 1\n[\s\S]*readme line 10\n```/);
+  assert.doesNotMatch(message, /readme line 11/);
+  assert.match(message, /src\/app\.ts:1: export const gateway = 1;/);
+  assert.match(message, /### d · git status · ok\n```text\n\?\? src\/new\.ts\n```/);
+  assert.match(message, /### e · read \.env · not run\nrefused: /);
+  assert.match(message, /### f · run rm -rf \/ · not run\nrefused: op "run" is not available/);
+  assert.doesNotMatch(message, new RegExp(fakeKey)); assert.match(message, /\[redacted credential\]/);
+  assert.doesNotMatch(message, /SECRET=1/);
+  const after = JSON.parse(fs.readFileSync(f.file, 'utf8')), before = JSON.parse(original);
+  assert.deepEqual(after.chunkedPrompt.chunks, before.chunkedPrompt.chunks); assert.deepEqual(after.runSettings, before.runSettings);
+  const backups = fs.readdirSync(path.join(f.state, 'studio', 'backups'));
+  assert.equal(backups.length, 1); assert.equal(fs.readFileSync(path.join(f.state, 'studio', 'backups', backups[0]), 'utf8'), original);
+
+  // Re-reading the same save neither re-runs nor rewrites.
+  assert.equal((await step(f)).summary.state, 'already_staged');
+  // If the composer was cleared, the recorded results come back without running again.
+  fs.writeFileSync(path.join(f.root, 'README.md'), 'changed\n');
+  fs.writeFileSync(f.file, original);
+  const again = await step(f);
+  assert.equal(again.summary.state, 'restage'); assert.equal(pendingOf(f.file), message);
+});
+
+test('a step never overwrites a draft, a foreign task or a reused request id', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.file, conversation(ask([{ op: 'list' }]), 'my own words'));
+  const original = fs.readFileSync(f.file, 'utf8');
+  const draft = await step(f);
+  assert.equal(draft.summary.state, 'refused'); assert.equal(draft.summary.written, false);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+
+  fs.writeFileSync(f.file, conversation(ask([{ op: 'list' }])));
+  assert.equal((await step(f)).summary.state, 'staged');
+  const first = pendingOf(f.file);
+  // Gemini answers the results but reuses r1.
+  const chunks = [...ask([{ op: 'list' }]), { text: first, role: 'user' }, { text: requestBlock({ task: TASK, request: 'r1', ops: [{ op: 'git' }] }), role: 'model', finishReason: 'STOP' }];
+  fs.writeFileSync(f.file, conversation(chunks));
+  const reused = await step(f);
+  assert.equal(reused.summary.state, 'protocol_error');
+  assert.match(pendingOf(f.file), /request=protocol-error[\s\S]*r1 was already used/);
+
+  fs.writeFileSync(f.file, conversation(ask([{ op: 'list' }], 'r9', 'cf-Other9999')));
+  const foreign = await step(f);
+  assert.equal(foreign.summary.state, 'refused'); assert.match(foreign.summary.error, /bound to cf-Test1234/);
+});
+
+test('dry run executes and writes nothing; a malformed block stages a correction', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.file, conversation(ask([{ op: 'read', path: 'README.md' }])));
+  const original = fs.readFileSync(f.file, 'utf8');
+  const dry = await step(f, ['--dry-run']);
+  assert.equal(dry.summary.state, 'would_execute'); assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+  assert.equal(fs.existsSync(path.join(f.state, 'studio', 'studio-ledger.json')), false);
+  fs.writeFileSync(f.file, conversation([{ text: 'go', role: 'user' }, { text: '```crossfeed-request\n{"task": "cf-Test1234", "ops": []}\n```', role: 'model', finishReason: 'STOP' }]));
+  const bad = await step(f, ['--task', TASK]);
+  assert.equal(bad.summary.state, 'protocol_error');
+  assert.match(pendingOf(f.file), /Nothing was executed/);
+});
+
+test('a turn stays inside its output budget', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'big.txt'), ('x'.repeat(99) + '\n').repeat(2000));
+  fs.writeFileSync(f.file, conversation(ask([{ id: 'a', op: 'read', path: 'big.txt', max_lines: 2000 }, { id: 'b', op: 'read', path: 'big.txt', start_line: 300, max_lines: 2000 },
+    { id: 'c', op: 'read', path: 'big.txt', start_line: 600, max_lines: 2000 }, { id: 'd', op: 'read', path: 'big.txt', start_line: 900, max_lines: 2000 }, { id: 'e', op: 'read', path: 'README.md' }])));
+  await step(f);
+  const message = pendingOf(f.file);
+  assert.ok(Buffer.byteLength(message) < 100 * 1024, `message is ${Buffer.byteLength(message)} bytes`);
+  assert.match(message, /### a · read big\.txt · lines 1-245 of 2000 · ok\nmore lines: read again with start_line 246; output cut at 24576 bytes/);
+  assert.match(message, /### e · read README\.md · not run\nskipped: this turn reached its output budget/);
+});
+
+test('instructions carry the task id and the CLI runs studio without an API key', async t => {
+  const f = fixture(t);
+  const logs: string[] = [];
+  await main(['studio', 'instructions', '--root', f.root, '--task', TASK], {}, { fetch: () => { throw new Error('no network'); }, log: message => logs.push(message) });
+  assert.match(logs[0], /Task id: cf-Test1234/); assert.match(logs[0], /"repo"/); assert.doesNotMatch(logs[0], new RegExp(f.base));
+  await assert.rejects(main(['status'], {}, { fetch: () => { throw new Error('no'); }, log: () => {} }), /CROSSFEED_API_KEY/);
+});
+
+test('Drive uploads only over the version that was read, with the prompt type, and proves it landed', t => {
+  const base = fs.mkdtempSync(tempPrefix('crossfeed-studio-drive-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  let version = '7', content = conversation([{ text: 'go', role: 'user' }]); const calls: string[][] = [];
+  const runner = (args: string[], cwd?: string) => {
+    calls.push(args);
+    const params = JSON.parse(args[args.indexOf('--params') + 1]);
+    // Like gws: transfer paths must be relative names inside the working directory.
+    for (const flag of ['--output', '--upload']) if (args.includes(flag)) assert.ok(cwd && !path.isAbsolute(args[args.indexOf(flag) + 1]));
+    if (args[2] === 'get' && params.alt === 'media') { fs.writeFileSync(path.join(cwd!, args[args.indexOf('--output') + 1]), content); return { status: 0, stdout: '{"status":"success"}' }; }
+    if (args[2] === 'get') return { status: 0, stdout: 'Using keyring backend: keyring\n' + JSON.stringify({ id: 'file_ABCDEFGHIJ', name: 'Probe', mimeType: PROMPT_MIME, version, modifiedTime: 'now' }) };
+    if (args[2] === 'update') { content = fs.readFileSync(path.join(cwd!, args[args.indexOf('--upload') + 1]), 'utf8'); version = String(Number(version) + 1); return { status: 0, stdout: '{}' }; }
+    return { status: 1, stdout: '' };
+  };
+  const drive = new DriveSource('file_ABCDEFGHIJ', path.join(base, 'drive'), runner);
+  assert.equal(drive.download(), content);
+  version = '8';
+  assert.throws(() => drive.upload('7', 'next'), /saved the conversation while Crossfeed worked/);
+  assert.equal(calls.some(args => args[2] === 'update'), false);
+  const landed = drive.upload('8', 'next');
+  assert.equal(landed.version, '9'); assert.equal(content, 'next');
+  const update = calls.find(args => args[2] === 'update')!;
+  assert.equal(update[update.indexOf('--upload-content-type') + 1], PROMPT_MIME);
+  assert.deepEqual(fs.readdirSync(path.join(base, 'drive')), []);
+  assert.throws(() => new DriveSource('bad id!', path.join(base, 'drive'), runner), /Drive file id/);
+});
+
+test('workbench_read windows long files for ChatGPT chats and keeps its old shape without a window', async t => {
+  const f = fixture(t);
+  const bench = new Workbench({ roots: [f.root], directory: path.join(f.state, 'bench') }); t.after(() => bench.close());
+  assert.deepEqual(Object.keys(await bench.call('workbench_read', { root: 'root1', path: 'README.md' })), ['path', 'text']);
+  const window = await bench.call('workbench_read', { root: 'root1', path: 'README.md', start_line: 29, max_lines: 5 });
+  assert.deepEqual(window, { path: 'README.md', text: 'readme line 29\nreadme line 30\n', start_line: 29, end_line: 30, total_lines: 30 });
+  assert.equal((await bench.call('workbench_read', { root: 'root1', path: 'README.md', max_lines: 2 })).next_start_line, 3);
+  await assert.rejects(bench.call('workbench_read', { root: 'root1', path: 'README.md', start_line: 0 }));
+  assert.deepEqual(lineWindow('', 1, 5), { text: '', start_line: 1, end_line: 0, total_lines: 0 });
+  assert.equal(lineWindow('a\nb', 2, 1).text, 'b');
+  assert.equal(redactCredentials('Authorization: Bearer abcdefghijklmnopqrstuvwxyz'), 'Authorization: Bearer [redacted credential]');
+  assert.equal(redactCredentials('password: string'), 'password: string');
+});

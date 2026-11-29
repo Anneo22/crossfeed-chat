@@ -8,6 +8,7 @@ import { defaultDirectory, loadConfig, saveConfig } from './config.ts';
 import { check, Fault, lease } from './security.ts';
 import { parseLegacyChats } from './legacy-chats.ts';
 import { Wakes } from './wake.ts';
+import { studioMain } from './studio-cli.ts';
 
 const help = `Crossfeed Chat
   serve --public-url https://your-tunnel.example --connector Crossfeed
@@ -35,6 +36,7 @@ const help = `Crossfeed Chat
   extension approve <id/code> Approve the matching extension pairing
   extension revoke <id>    Revoke that extension's access
   wake <label>             Start a fresh chat for a saved worker
+  studio ...               Let a Google AI Studio chat read a local repo (studio --help; needs no key)
 All control commands accept --api-port. Supply CROSSFEED_API_KEY through
 the environment. Install the extension and approve its pairing code.
 Keys are never printed or written by this CLI.`;
@@ -68,6 +70,8 @@ export function diagnose(status: ReturnType<App['status']>) {
 interface CLIResponse { ok: boolean; status: number; json(): Promise<any> }
 interface CLIIO { fetch: (url: string, init: RequestInit) => Promise<CLIResponse>; log: (message: string) => void }
 export async function main(argv: string[] = process.argv.slice(2), env: Record<string, string | undefined> = process.env, io: CLIIO = { fetch, log: console.log }) {
+  // The AI Studio bridge works on files and Drive, never on the control API, so it needs no key.
+  if (argv[0] === 'studio') { await studioMain(argv.slice(1), env, io); return; }
   if (argv[0] === 'cancel' && argv[1]?.startsWith('-') && /^[A-Za-z0-9_-]{32}$/.test(argv[1])) argv = [argv[0], ...argv.slice(2), '--', argv[1]];
   // OAuth IDs are URL-safe and can start with a hyphen; treat the revoke ID as data.
   if (argv[0] === 'client' && argv[1] === 'revoke' && argv[2]?.startsWith('-') && argv[2] !== '--') argv = [...argv.slice(0, 2), ...argv.slice(3), '--', argv[2]];
