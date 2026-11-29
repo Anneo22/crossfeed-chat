@@ -283,6 +283,15 @@ test('the user global git excludes hide files too, and a git failure shows nothi
   const message = pendingOf(f.file);
   assert.doesNotMatch(message, /secretnotes|gateway hidden plan/);
   assert.match(message, /search "hidden plan" in \. · 0 matches/);
+  // git status does not list a globally ignored file as untracked either.
+  fs.writeFileSync(f.file, conversation(ask([{ id: 'a', op: 'git', view: 'status' }], 'r2')));
+  await step(f);
+  assert.doesNotMatch(pendingOf(f.file), /secretnotes/);
+  // The repository's own excludes file wins over the global one, as in git.
+  fs.writeFileSync(path.join(f.root, 'repo-ignore'), '*.localsecret\n');
+  fs.writeFileSync(path.join(f.root, 'mine.localsecret'), 'x\n');
+  assert.equal(spawnSync('/usr/bin/git', ['-C', f.root, 'config', 'core.excludesFile', path.join(f.root, 'repo-ignore')]).status, 0);
+  assert.equal(visibleFiles(f.root).has('mine.localsecret'), false);
   fs.renameSync(path.join(f.root, '.git'), path.join(f.root, 'git-moved'));
   assert.throws(() => visibleFiles(f.root), /nothing is shown/);
 });

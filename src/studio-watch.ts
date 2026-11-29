@@ -1,7 +1,8 @@
 // AI Studio bridge, phase 3: keep one AI Studio conversation going. The watcher reads the
-// conversation from Drive, runs and stages each request (as `studio step` does), and offers the
-// staged message to the Crossfeed Studio browser extension, which reloads the registered chat,
-// checks the composer and presses Run once. A continuation is handed out once and never re-offered.
+// conversation from Drive (it never writes it), runs each request as `studio step` does, and offers
+// the results message to the Crossfeed Studio browser extension, which types it into the empty
+// composer of a chat you allowed and presses Run once. An offer is bound to the exact conversation
+// it answers, is handed out once, and is checked against Drive again right before Run.
 import fs from 'node:fs';
 import http from 'node:http';
 import type { Server } from 'node:http';
@@ -10,10 +11,13 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Workbench } from './workbench.ts';
 import { check, Fault, object, privateDirectory } from './security.ts';
 import { DriveSource } from './studio-drive.ts';
-import { DEFAULT_LIMITS, StudioLedger, parsePrompt, planStep, withPending } from './studio.ts';
+import { DEFAULT_LIMITS, StudioLedger, parsePrompt, planStep } from './studio.ts';
+import type { StudioPrompt } from './studio.ts';
 
 export interface Continuation {
-  id: string; prompt: string; request: string; sha256: string; bytes: number; message: string; header: string; turn: number;
+  id: string; prompt: string; request: string; sha256: string; bytes: number; message: string; header: string;
+  /** The conversation this message answers: how many turns it had, a digest of them, and the Drive version last seen unchanged. */
+  count: number; identity: string; version: string;
   state: 'ready' | 'claimed' | 'authorized' | 'submitted' | 'failed' | 'uncertain'; created_at: number; claimed_at?: number; reported_at?: number; detail?: string;
 }
 export interface WatchOptions {
@@ -24,6 +28,8 @@ export type TickResult = 'waiting' | 'final' | 'paused' | 'limit';
 // AI Studio may trim trailing whitespace when it saves a submitted message; nothing else counts as the same text.
 const same = (saved: string, sent: string) => saved === sent || saved.trimEnd() === sent.trimEnd();
 const sha = (text: string) => createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
+// Thoughts are already left out by parsePrompt, so re-saving or re-thinking an answer does not change it.
+const digest = (prompt: StudioPrompt, count = prompt.turns.length) => sha(JSON.stringify(prompt.turns.slice(0, count).map(turn => [turn.role, turn.text])));
 
 export function extensionToken(directory: string) {
   privateDirectory(directory);
@@ -49,7 +55,8 @@ export class StudioWatch {
       if (object(saved)) {
         this.turns = Number(saved.turns) || 0;
         this.handed = Array.isArray(saved.handed) ? saved.handed.filter((key: unknown) => typeof key === 'string') : [];
-        const current = saved.current as Continuation | null;
+        let current = saved.current as Continuation | null;
+        if (current && typeof current.identity !== 'string') current = { ...current, state: 'uncertain', detail: 'the watch state is from an older version; check the chat, then move it aside' };
         // A hand-out that was never reported may or may not have been submitted: never offer it again.
         if (current && (current.state === 'claimed' || current.state === 'authorized')) { current.state = 'uncertain'; current.detail = 'the watcher stopped while the extension held this continuation'; }
         this.current = current;
@@ -88,56 +95,37 @@ export class StudioWatch {
     if (age < this.options.settleMs) return 'waiting';
     const prompt = parsePrompt(drive.download());
     if (current) {
-      const after = prompt.turns.filter(turn => turn.index > current.turn);
-      const delivered = after.length > 0 && after[0].role === 'user' && same(after[0].text, current.message);
-      if (!delivered) {
-        if (after.length) {
-          // The conversation moved on without this message: withdraw an unclaimed offer, pause on a claimed one.
-          if (current.state !== 'ready') { this.pause('the conversation moved on while the extension held a message; check the chat'); return 'paused'; }
-          this.note({ event: 'withdrawn', request: current.request });
-          this.current = null; this.save();
-        } else {
-          // The open chat saved its empty composer over the staged copy: put the same text back for the reload.
-          if (current.state === 'ready' && prompt.pendingEmpty) {
-            try { this.lastVersion = drive.upload(meta.version, withPending(prompt, current.message)).version; this.note({ event: 'restaged', request: current.request }); }
-            catch (error) {
-              if (error instanceof Fault && error.code === 'studio_conflict') return 'waiting';
-              this.pause('the Drive write failed or could not be confirmed; check the chat'); return 'paused';
-            }
-            return 'waiting';
-          }
-          this.lastVersion = meta.version; return 'waiting';
-        }
-      } else {
+      const kept = prompt.turns.length >= current.count && digest(prompt, current.count) === current.identity;
+      const after = kept ? prompt.turns.slice(current.count) : [];
+      if (kept && after.length === 0) { current.version = meta.version; this.save(); this.lastVersion = meta.version; return 'waiting'; }
+      if (kept && after[0].role === 'user' && same(after[0].text, current.message)) {
         this.note({ event: 'delivered', request: current.request });
         this.current = null; this.save();
+      } else if (current.state === 'ready') {
+        // The conversation moved on or was edited before anyone took the offer: withdraw it and read what is there now.
+        this.note({ event: 'withdrawn', request: current.request });
+        this.current = null; this.save();
+      } else {
+        this.pause(kept ? 'the conversation moved on while the extension held a message; check the chat' : 'the conversation was edited while the extension held a message; check the chat');
+        return 'paused';
       }
     }
     const plan = await planStep(prompt, `drive:${drive.id}`, this.ledger, () => this.workbench(), { task: this.options.task, limits: DEFAULT_LIMITS });
     if (plan.state === 'final') { this.final = plan.final ?? ''; this.note({ event: 'final', task: plan.task }); return 'final'; }
-    let message: string | undefined, version = meta.version;
-    const turn = prompt.turns.at(-1)?.index ?? -1;
-    if (plan.state === 'staged' || plan.state === 'protocol_error' || plan.state === 'restage' || plan.state === 'already_staged') {
-      message = plan.state === 'already_staged' ? prompt.pending : plan.message!;
-      if (this.handed.includes(`${turn}:${sha(message)}`)) { this.pause('this message was already handed to the extension once; check the chat'); return 'paused'; }
-      if (plan.state !== 'already_staged') {
-        if (this.turns >= this.options.maxTurns) { this.note({ event: 'limit', turns: this.turns }); return 'limit'; }
-        // An unknown write outcome is never retried: it could overwrite a save made meanwhile.
-        try { version = drive.upload(meta.version, withPending(prompt, message)).version; }
-        catch (error) {
-          if (error instanceof Fault && error.code === 'studio_conflict') { this.note({ event: 'conflict' }); return 'waiting'; }
-          this.pause(`the Drive write failed or could not be confirmed (${error instanceof Fault ? error.message : 'unknown error'}); check the chat`); return 'paused';
-        }
-        this.turns++;
-      }
-    } else this.note({ event: plan.state, request: plan.request, error: plan.error });
-    if (message) {
-      this.current = { id: randomBytes(16).toString('base64url'), prompt: drive.id, request: plan.request!, sha256: sha(message), bytes: Buffer.byteLength(message), message,
-        header: message.split('\n')[0], turn, state: 'ready', created_at: now() };
-      this.save();
-      this.note({ event: 'staged', request: plan.request, state: plan.state, ops: plan.ops, turn: this.turns });
+    this.lastVersion = meta.version;
+    if (plan.state !== 'staged' && plan.state !== 'protocol_error' && plan.state !== 'restage' && plan.state !== 'already_staged') {
+      this.note({ event: plan.state, request: plan.request, error: plan.error });
+      return 'waiting';
     }
-    this.lastVersion = version;
+    const message = plan.state === 'already_staged' ? prompt.pending : plan.message!;
+    const identity = digest(prompt);
+    if (this.handed.includes(identity)) { this.pause('a message for this exact conversation was already handed to the extension once; check the chat'); return 'paused'; }
+    if (this.turns >= this.options.maxTurns) { this.note({ event: 'limit', turns: this.turns }); return 'limit'; }
+    this.turns++;
+    this.current = { id: randomBytes(16).toString('base64url'), prompt: drive.id, request: plan.request!, sha256: sha(message), bytes: Buffer.byteLength(message), message,
+      header: message.split('\n')[0], count: prompt.turns.length, identity, version: meta.version, state: 'ready', created_at: now() };
+    this.save();
+    this.note({ event: 'staged', request: plan.request, state: plan.state, ops: plan.ops, turn: this.turns });
     return 'waiting';
   }
 
@@ -151,14 +139,27 @@ export class StudioWatch {
     const current = this.current;
     check(!this.paused && current && current.id === id && current.state === 'ready', 'That continuation is not available', 409, 'studio_claim');
     current.state = 'claimed'; current.claimed_at = this.options.now();
-    this.handed.push(`${current.turn}:${current.sha256}`); this.save();
+    this.handed.push(current.identity); this.save();
     this.note({ event: 'claimed', request: current.request });
     return { id: current.id, message: current.message, sha256: current.sha256 };
   }
-  /** The last word before Run is pressed: once, for the claimed message, while nothing is paused or late. */
+  /** The last word before Run is pressed: once, for the claimed message, while nothing is paused or late and Drive still holds the conversation it answers. */
   authorize(id: unknown) {
     const current = this.current;
     check(!this.paused && current && current.id === id && current.state === 'claimed' && this.options.now() - current.claimed_at! <= this.options.claimTimeoutMs, 'Not authorized', 409, 'studio_authorize');
+    let unchanged = false;
+    try {
+      const meta = this.options.drive.meta();
+      if (meta.version === current.version) unchanged = true;
+      else {
+        // A save since the offer is fine only if it changed nothing but the composer, and the composer holds nothing or this message.
+        const prompt = parsePrompt(this.options.drive.download());
+        unchanged = prompt.turns.length === current.count && digest(prompt) === current.identity && (prompt.pendingEmpty || prompt.pending === current.message);
+        if (unchanged) current.version = meta.version;
+      }
+    } catch {}
+    if (!unchanged) { this.pause('the conversation changed on Drive after the message was prepared, or Drive could not be checked; nothing was submitted'); }
+    check(unchanged, 'Not authorized: the conversation changed', 409, 'studio_authorize');
     current.state = 'authorized'; this.save();
     return { ok: true };
   }

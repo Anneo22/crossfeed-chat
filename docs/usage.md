@@ -305,7 +305,7 @@ Gemini can list, read windows of, search, and see `git status`/`diff` of one rep
 
 ### Let Crossfeed continue the chat
 
-`studio watch` keeps one conversation going until Gemini answers with `crossfeed-final`. It reads the conversation from Drive every few seconds, runs each finished request once, stages the results, and offers them to the **Crossfeed Studio** extension. The extension reloads the chat, checks that the composer holds exactly the staged text, gets a one-time permit from the watcher, presses Run once and reports back. If the open chat saved its empty composer over the staged copy before the reload, the watcher writes the same text back. It works in Chrome, Brave and other Chromium browsers on macOS and Linux.
+`studio watch` keeps one conversation going until Gemini answers with `crossfeed-final`. It reads the conversation from Drive every few seconds (it never writes it), runs each finished request once, and offers the results to the **Crossfeed Studio** extension. The extension types them into the chat's empty composer, gets a one-time permit, presses Run once and reports back. It works in Chrome, Brave and other Chromium browsers on macOS and Linux.
 
 1. Load `extension-studio/` as an unpacked extension (Developer mode in `chrome://extensions` or `brave://extensions`). It needs no build. It is separate from the ChatGPT wake extension.
 2. Start the watcher, then paste its token into the extension's options:
@@ -317,7 +317,16 @@ Gemini can list, read windows of, search, and see `git status`/`diff` of one rep
 
 3. Open the chat in AI Studio, click the Crossfeed Studio icon and choose **Let Crossfeed continue this chat**. Only chats you allow there are ever touched.
 
-The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). It stops and explains instead of guessing (exit status 2; 3 at the turn limit) when the extension claimed a message but never reported, when Run did not start, when the composer held anything but exactly the staged text, when the conversation moved on while a message was out, when a Drive write could not be confirmed, or when a submitted message never reached Drive; check the chat, then start it again. A message handed to the extension is never offered again, even after a restart. Only one tab can hold a message, and only that tab gets the permit to press Run, after the extension checks again that you still allow the chat and the watcher confirms the message is still current. The permit is recorded before Run is pressed, so a reload at the wrong moment is reported, not repeated. The extension leaves a chat alone while Gemini is generating or while the composer holds anything but the staged text. The watcher reads Drive only after AI Studio has been quiet for 15 seconds; Drive offers no write-if-unchanged through `gws`, so do not type in a chat while Crossfeed continues it. `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), answers only requests that carry the token, and checks the Host header.
+The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), answers only requests that carry the token, and checks the Host header.
+
+How it avoids doing the wrong thing:
+
+- **Your typing comes first.** The extension writes only into an empty composer with no attached files, and leaves a chat alone while Gemini is generating. If you start typing after it took a message, it leaves your text and stops.
+- **Once per message.** Only one tab can hold a message, and only that tab gets the permit to press Run. A message is handed out once, even across restarts, and never twice for the same conversation.
+- **Checked at the last moment.** Right before Run, the extension checks again that you still allow the chat (revoking takes effect at once), and the watcher re-reads Drive to confirm the conversation is still the one the message answers. Then the page itself is checked once more: same chat, exactly the message in the composer, nothing generating.
+- **Stops instead of guessing** (exit status 2; 3 at the turn limit). That covers a message that was taken but never reported, a page that reloaded or a tab that closed mid-flight, a Run that did not start, a conversation that moved on or was edited while a message was out, and a submitted message that never reached Drive. Before stopping, the extension clears anything it typed and did not submit. Check the chat, then start the watcher again.
+
+The watcher reads Drive only after AI Studio has been quiet for 15 seconds, because AI Studio saves in bursts after an answer.
 
 AI Studio saves a chat to Drive only after you allow it once ("Save your conversations in Google Drive"); it saves a finished answer about half a minute after it ends.
 

@@ -116,13 +116,12 @@ function cut(text: string, bytes: number) {
   return { text: text.slice(0, newline > end / 2 ? newline + 1 : end), cut: true };
 }
 
-/** Runs the request's operations one at a time through the workbench's read-only tools. */
-/** Files git shows (tracked, plus untracked that .gitignore does not hide), or undefined outside a git repository. */
+/** Files git shows: tracked, plus untracked ones that no ignore file hides. Throws when git cannot list them. */
 export function visibleFiles(root: string): Set<string> {
   const env = { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', HOME: process.env.HOME ?? '', XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
   const git = (args: string[], extra: Record<string, string> = {}) => spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: { ...env, ...extra } });
-  // Only the user's global excludes file is taken from their git config; nothing else from it runs here.
-  const excludes = git(['config', '--global', '--get', 'core.excludesFile']).stdout?.trim();
+  // Only the excludes file is taken from the user's git config (the repository's setting wins over the global one, as in git); nothing else from it runs here.
+  const excludes = git(['config', '--path', '--get', 'core.excludesFile']).stdout?.trim();
   const result = git(['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...(excludes ? ['-c', `core.excludesFile=${excludes}`] : []), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { GIT_CONFIG_GLOBAL: '/dev/null' });
   // Fail closed: without git's own list nothing is shown.
   check(result.status === 0, 'Git could not list the repository, so nothing is shown', 503, 'studio_git');
@@ -164,8 +163,9 @@ export async function execute(request: StudioRequest, bench: Workbench, limits: 
       } else if (op.op === 'git') {
         const view = op.view ?? 'status';
         check(view === 'status' || view === 'diff', 'git view must be status or diff');
+        check(visible !== null, 'Git could not list the repository, so nothing is shown', 503);
         const result = await bench.call('workbench_git', { root, view, ...(op.staged ? { staged: true } : {}) }, { client: 'studio' });
-        body = view === 'status' ? (result.status ?? []).map(row => `${row.status} ${row.previous ? row.previous + ' -> ' : ''}${row.path}`).join('\n') || '(clean)' : result.diff || '(no diff)';
+        body = view === 'status' ? (result.status ?? []).filter(row => !row.status.includes('?') || shown(row.path)).map(row => `${row.status} ${row.previous ? row.previous + ' -> ' : ''}${row.path}`).join('\n') || '(clean)' : result.diff || '(no diff)';
         title = `git ${view}${op.staged ? ' --staged' : ''}`; if (result.truncated) note = 'output truncated';
       } else throw new Fault(400, 'studio_op', `op "${op.op}" is not available; this session allows ${OPS.join(', ')}`);
       const bounded = cut(redactCredentials(body), Math.min(limits.opBytes, budget));
