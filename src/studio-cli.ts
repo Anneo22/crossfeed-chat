@@ -1,5 +1,6 @@
 // crossfeed-chat studio ...: the offline AI Studio bridge commands. They need no running server and no API key.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { defaultDirectory } from './config.ts';
@@ -78,7 +79,12 @@ export async function studioMain(argv: string[], env: Record<string, string | un
     const prompt = parsePrompt(before);
     const plan = await planStep(prompt, sourceKey, ledger, workbench, { task: flags.task, limits: DEFAULT_LIMITS, dryRun: flags['dry-run'] });
     const stage = ['staged', 'protocol_error', 'restage'].includes(plan.state) && !flags['dry-run'];
-    if (stage) write(withPending(prompt, plan.message!));
+    if (stage) {
+      // Recorded before the write: whatever happens next, a watcher never offers this message on its own.
+      const digestOf = createHash('sha256').update(Buffer.from(plan.message!, 'utf8')).digest('hex');
+      if (!ledger.byHand.includes(digestOf)) { ledger.byHand.push(digestOf); ledger.save(); }
+      write(withPending(prompt, plan.message!));
+    }
     const next: Record<string, string> = {
       staged: 'Reopen the conversation in AI Studio, check that the composer starts with "crossfeed-results", then press Run.',
       restage: 'Results were staged again from the record (nothing re-ran). Reopen the conversation, check the composer, press Run.',

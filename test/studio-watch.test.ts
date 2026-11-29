@@ -58,7 +58,7 @@ test('the watcher prepares each request once, never writes Drive, hands it out o
   assert.throws(() => watch.authorize('other'), /Not authorized/);
   // A save that changed nothing (AI Studio re-saving the open chat) does not block Run.
   f.fake.save(data => { data.runSettings.temperature = 0.4; });
-  watch.authorize(offer.id);
+  watch.verify(offer.id); watch.authorize(offer.id);
   assert.throws(() => watch.authorize(offer.id), /Not authorized/);
   watch.report(offer.id, 'submitted', undefined);
   f.fake.save(userTurn(claimed.message));
@@ -100,7 +100,7 @@ test('a failed submission pauses; an exact manual submission counts as delivered
   const g = fixture(t); const limited = new StudioWatch({ root: g.root, drive: g.fake.drive, directory: g.directory, task: TASK, maxTurns: 1, now: () => 1, log: () => {} }); t.after(() => limited.close());
   g.fake.say('user', 'Go'); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
   await limited.tick();
-  const first = limited.next().continuation!; limited.claim(first.id); limited.authorize(first.id); limited.report(first.id, 'submitted', undefined);
+  const first = limited.next().continuation!; limited.claim(first.id); limited.verify(first.id); limited.authorize(first.id); limited.report(first.id, 'submitted', undefined);
   g.fake.save(userTurn(limited.current!.message));
   g.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list' }] }));
   assert.equal(await limited.tick(), 'limit');
@@ -122,6 +122,7 @@ test('the extension endpoint needs the token and a local Host, and claims once',
   const first = await call('/studio/claim', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) });
   assert.equal(first.status, 200); assert.match((await first.json()).message, /^crossfeed-results task=cf-Watch1234 request=r1/);
   assert.equal((await call('/studio/claim', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) })).status, 409);
+  assert.equal((await call('/studio/verify', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) })).status, 200);
   assert.equal((await call('/studio/authorize', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) })).status, 200);
   assert.equal((await call('/studio/authorize', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) })).status, 409);
   assert.equal((await call('/studio/report', { method: 'POST', body: JSON.stringify({ id: next.continuation.id, outcome: 'submitted' }) })).status, 200);
@@ -134,7 +135,7 @@ test('review regressions: offers bind to the exact conversation; edits withdraw 
   await watch.tick();
   const first = watch.current!;
   assert.match(first.header, /request=protocol-error/);
-  const offer = watch.next().continuation!; watch.claim(offer.id); watch.authorize(offer.id); watch.report(offer.id, 'submitted', undefined);
+  const offer = watch.next().continuation!; watch.claim(offer.id); watch.verify(offer.id); watch.authorize(offer.id); watch.report(offer.id, 'submitted', undefined);
   f.fake.save(userTurn(first.message + '\n'));
   f.fake.say('model', block('{not json'));
   await watch.tick();
@@ -152,7 +153,7 @@ test('review regressions: offers bind to the exact conversation; edits withdraw 
   const g = fixture(t); const rewound = g.make(); t.after(() => rewound.close());
   g.fake.say('user', 'Go'); g.fake.say('model', block('{bad'));
   await rewound.tick();
-  const o = rewound.next().continuation!; rewound.claim(o.id); rewound.authorize(o.id); rewound.report(o.id, 'submitted', undefined);
+  const o = rewound.next().continuation!; rewound.claim(o.id); rewound.verify(o.id); rewound.authorize(o.id); rewound.report(o.id, 'submitted', undefined);
   g.fake.save(userTurn(rewound.current!.message)); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
   await rewound.tick(); assert.equal(rewound.current!.request, 'r1');
   g.fake.save(data => { data.chunkedPrompt.chunks = [data.chunkedPrompt.chunks[0], { text: 'thinking', role: 'model', isThought: true }, data.chunkedPrompt.chunks[1]]; });
@@ -177,7 +178,7 @@ test('authorization re-reads Drive: a changed conversation, a draft or an unreac
     const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
     f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
     await watch.tick();
-    const offer = watch.next().continuation!; watch.claim(offer.id);
+    const offer = watch.next().continuation!; watch.claim(offer.id); watch.verify(offer.id);
     // Within the quiet period the watcher has not read these yet; authorization still sees them.
     if (change === 'turn') f.fake.save(userTurn('a competing question'));
     if (change === 'draft') f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: 'half a thought', role: 'user' }]; });
@@ -451,11 +452,11 @@ test('review 4: a delivered message is never offered again, whatever is edited o
   const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
   f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
   await watch.tick();
-  const first = watch.next().continuation!; watch.claim(first.id); watch.authorize(first.id); watch.report(first.id, 'submitted', undefined);
+  const first = watch.next().continuation!; watch.claim(first.id); watch.verify(first.id); watch.authorize(first.id); watch.report(first.id, 'submitted', undefined);
   f.fake.save(userTurn(watch.current!.message)); f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list' }] }));
   await watch.tick();
   const second = watch.next().continuation!; const text = watch.current!.message;
-  watch.claim(second.id); watch.authorize(second.id); watch.report(second.id, 'submitted', undefined);
+  watch.claim(second.id); watch.verify(second.id); watch.authorize(second.id); watch.report(second.id, 'submitted', undefined);
   f.fake.save(userTurn(text)); await watch.tick(); assert.equal(watch.current, null);
   f.fake.save(data => { data.chunkedPrompt.chunks.pop(); delete data.chunkedPrompt.chunks[1].finishReason; });
   assert.equal(await watch.tick(), 'paused'); assert.match(watch.paused!, /already sent/);
@@ -473,12 +474,11 @@ test('review 4: a delivered message is never offered again, whatever is edited o
   g.fake.save(data => { data.chunkedPrompt.chunks.pop(); });
   assert.equal(await other.tick(), 'paused'); assert.match(other.paused!, /already sent/);
 
-  // Results prepared earlier by someone else (no record here) pause instead of being offered.
+  // Results prepared by a watcher whose state was moved aside pause instead of being offered.
   const h = fixture(t);
-  await studioMain(['instructions', '--root', h.root, '--task', TASK, '--state-dir', path.dirname(h.directory)], {}, { log: () => {} });
   h.fake.say('user', 'Go'); h.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
-  await studioMain(['step', '--root', h.root, '--drive', ID, '--state-dir', path.dirname(h.directory)], {}, { log: () => {}, runner: h.fake.runner });
-  h.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
+  const lost = h.make(); await lost.tick(); assert.equal(lost.current!.request, 'r1'); await lost.close();
+  fs.renameSync(path.join(h.directory, `watch-${ID}.json`), path.join(h.directory, 'moved-aside.json'));
   const third = h.make(); t.after(() => third.close());
   assert.equal(await third.tick(), 'paused'); assert.match(third.paused!, /prepared earlier/);
 });
@@ -498,4 +498,43 @@ test('review 4: watch state from an older version is not trusted, and a replaced
   g.fake.save(data => { data.chunkedPrompt.chunks[0].driveImage = { id: 'image-B' }; });
   await watch.tick();
   assert.doesNotMatch(watch.current!.message, /hello watcher/); assert.match(watch.current!.message, /already used/);
+});
+
+test('review 5: a step staged by hand while the watcher was stopped is never offered, and an outdated extension cannot skip the check', async t => {
+  const f = fixture(t);
+  await studioMain(['instructions', '--root', f.root, '--task', TASK, '--state-dir', path.dirname(f.directory)], {}, { log: () => {} });
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  const first = f.make(); await first.tick(); const offered = first.current!.message; await first.close();
+  // Stopped with the offer open; the person stages it with studio step, sends it, rewinds and restarts the watcher.
+  await studioMain(['step', '--root', f.root, '--drive', ID, '--state-dir', path.dirname(f.directory)], {}, { log: () => {}, runner: f.fake.runner });
+  assert.equal(f.fake.state.data.chunkedPrompt.pendingInputs[0].text, offered);
+  f.fake.save(userTurn(offered)); f.fake.save(data => { data.chunkedPrompt.chunks.pop(); });
+  const again = f.make(); t.after(() => again.close());
+  assert.equal(again.next().continuation, null);
+  assert.equal(await again.tick(), 'paused'); assert.match(again.paused!, /already sent/);
+
+  // An extension that asks for the click without the check before writing is refused, and the watcher pauses.
+  const g = fixture(t); const watch = g.make(); t.after(() => watch.close());
+  g.fake.say('user', 'Go'); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  await watch.tick();
+  const offer = watch.next().continuation!; watch.claim(offer.id);
+  assert.throws(() => watch.authorize(offer.id), /Not authorized/); assert.match(watch.paused!, /update the Crossfeed Studio extension/);
+
+  // A draft saved from another tab that equals the message is not an empty composer.
+  const h = fixture(t); const other = h.make(); t.after(() => other.close());
+  h.fake.say('user', 'Go'); h.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  await other.tick();
+  const o = other.next().continuation!; const message = other.claim(o.id).message;
+  h.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: message, role: 'user' }]; });
+  assert.throws(() => other.verify(o.id), /Not authorized/);
+});
+
+test('review 5: attachment key order is not a change, and oversized results carry their own reference', async () => {
+  const { parsePrompt, resultsMessage } = await import('../src/studio.ts');
+  const a = parsePrompt(JSON.stringify({ chunkedPrompt: { chunks: [{ role: 'user', text: 'x', driveImage: { id: 'i', mime: 'image/png' } }] } }));
+  const b = parsePrompt(JSON.stringify({ chunkedPrompt: { chunks: [{ role: 'user', text: 'x', driveImage: { mime: 'image/png', id: 'i' } }] } }));
+  assert.equal(a.turns[0].media, b.turns[0].media);
+  const huge = [{ id: '1', op: 'read', ok: true, title: 'read big', body: 'x'.repeat(400_000) }];
+  const one = resultsMessage({ task: TASK, request: 'r1' }, huge, undefined, 'aaaaaaaaaaaa'), two = resultsMessage({ task: TASK, request: 'r2' }, huge, undefined, 'bbbbbbbbbbbb');
+  assert.match(one, /exceed the turn limit/); assert.notEqual(one, two);
 });

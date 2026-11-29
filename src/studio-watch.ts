@@ -17,7 +17,7 @@ import type { StudioPrompt } from './studio.ts';
 export interface Continuation {
   id: string; prompt: string; request: string; sha256: string; bytes: number; message: string; header: string;
   /** The conversation this message answers: how many turns it had and a digest of them. */
-  count: number; identity: string;
+  count: number; identity: string; verified_at?: number;
   state: 'ready' | 'claimed' | 'authorized' | 'submitted' | 'failed' | 'uncertain'; created_at: number; claimed_at?: number; reported_at?: number; detail?: string;
 }
 export interface WatchOptions {
@@ -71,6 +71,9 @@ export class StudioWatch {
         if (current && (current.state === 'failed' || current.state === 'uncertain')) this.paused = current.detail ?? current.state;
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Fault(500, 'studio_watch', 'Watch state is unreadable; move it aside to start over'); }
+    // Messages a manual `studio step` staged while this watcher was stopped count as sent; an open offer for one is dropped.
+    for (const digestOf of this.ledger.byHand) if (!this.sent.includes(digestOf)) this.sent.push(digestOf);
+    if (this.current?.state === 'ready' && this.sent.includes(this.current.sha256)) { this.note({ event: 'handled_by_hand', request: this.current.request }); this.current = null; }
   }
   save() {
     const temporary = `${this.file}.${process.pid}.tmp`;
@@ -161,24 +164,27 @@ export class StudioWatch {
     if (!this.sent.includes(digestOf)) this.sent.push(digestOf);
     this.prepared = this.prepared.filter(item => item !== digestOf);
   }
-  /** Drive still shows exactly the conversation the claimed message answers, with an empty composer or this message in it and nothing attached. */
-  fresh(current: Continuation) {
+  /** Drive still shows exactly the conversation the claimed message answers, nothing attached, and a composer that is empty (or, once written, holds this message). */
+  fresh(current: Continuation, written: boolean) {
     try {
       const prompt = parsePrompt(this.options.drive.download());
-      const plain = prompt.pendingEmpty || (prompt.pending === current.message && Array.isArray(prompt.data.chunkedPrompt.pendingInputs)
-        && prompt.data.chunkedPrompt.pendingInputs.every((input: unknown) => object(input) && Object.keys(input).every(key => key === 'text' || key === 'role') && (input.role === undefined || input.role === 'user')));
+      const inputs = prompt.data.chunkedPrompt.pendingInputs;
+      const plain = prompt.pendingEmpty || (written && prompt.pending === current.message && Array.isArray(inputs)
+        && inputs.every((input: unknown) => object(input) && Object.keys(input).every(key => key === 'text' || key === 'role') && (input.role === undefined || input.role === 'user')));
       return prompt.turns.length === current.count && digest(prompt) === current.identity && plain;
     } catch { return false; }
   }
-  held(id: unknown, phase: 'check' | 'authorize') {
+  held(id: unknown, phase: 'verify' | 'authorize') {
     const current = this.current;
     check(!this.paused && current && current.id === id && current.state === 'claimed' && this.options.now() - current.claimed_at! <= this.options.claimTimeoutMs, 'Not authorized', 409, `studio_${phase}`);
-    if (!this.fresh(current)) { this.pause('the conversation changed on Drive after the message was prepared, or Drive could not be checked; nothing was submitted'); }
+    // Run is authorized only after the check before writing: an extension that skips it is out of date.
+    if (phase === 'authorize' && current.verified_at === undefined) this.pause('the extension asked to press Run without the check before writing; update the Crossfeed Studio extension');
+    else if (!this.fresh(current, phase === 'authorize')) this.pause('the conversation changed on Drive after the message was prepared, or Drive could not be checked; nothing was submitted');
     check(!this.paused, 'Not authorized: the conversation changed', 409, `studio_${phase}`);
     return current;
   }
-  /** Before the extension writes anything: the claim is current and Drive agrees. Changes nothing. */
-  verify(id: unknown) { this.held(id, 'check'); return { ok: true }; }
+  /** Before the extension writes anything: the claim is current and Drive shows the same conversation with an empty composer. */
+  verify(id: unknown) { const current = this.held(id, 'verify'); current.verified_at = this.options.now(); this.save(); return { ok: true }; }
   /** The last word, once, right before Run is pressed: Drive is read again with the message already in the composer. */
   authorize(id: unknown) {
     const current = this.held(id, 'authorize');

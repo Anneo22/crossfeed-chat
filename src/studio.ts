@@ -28,6 +28,9 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 export const newTask = () => `cf-${randomBytes(6).toString('base64url')}`;
 
 /** Reads AI Studio's saved-prompt JSON. Thought chunks and thought parts are never treated as answers. */
+// Object keys sorted, array order kept: the same metadata saved in another key order is the same attachment.
+const canonical = (value: unknown): string => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
+  : object(value) ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value) ?? 'null';
 const MEDIA_KEYS = ['driveDocument', 'driveImage', 'driveVideo', 'driveAudio', 'inlineData', 'inlineImage', 'fileData', 'youtubeVideo', 'image', 'video', 'audio', 'document'];
 export function parsePrompt(source: string): StudioPrompt {
   check(Buffer.byteLength(source) <= PROMPT_BYTES, 'AI Studio conversation file is too large');
@@ -41,7 +44,7 @@ export function parsePrompt(source: string): StudioPrompt {
     const text = parts.length ? parts.map((part: { text: string }) => part.text).join('') : typeof chunk.text === 'string' ? chunk.text : '';
     // Attached files belong to the turn too: their fields (not their bytes) are kept as one string, so replacing one changes the turn.
     const media = [...MEDIA_KEYS.filter(key => key in chunk).map(key => [key, chunk[key]]), ...(Array.isArray(chunk.parts) ? chunk.parts.filter((part: unknown) => object(part) && typeof part.text !== 'string') : [])];
-    turns.push({ index, role: chunk.role, text, ...(typeof chunk.finishReason === 'string' ? { finishReason: chunk.finishReason } : {}), ...(media.length ? { media: JSON.stringify(media) } : {}) });
+    turns.push({ index, role: chunk.role, text, ...(typeof chunk.finishReason === 'string' ? { finishReason: chunk.finishReason } : {}), ...(media.length ? { media: canonical(media) } : {}) });
   });
   const pendingInputs = data.chunkedPrompt.pendingInputs;
   const pending = Array.isArray(pendingInputs) ? pendingInputs.map((input: unknown) => object(input) && typeof input.text === 'string' ? input.text : '').join('') : '';
@@ -193,10 +196,10 @@ export async function execute(request: StudioRequest, bench: Workbench, limits: 
 }
 
 const fence = (body: string) => '`'.repeat(Math.max(3, ...[...body.matchAll(/`+/g)].map(match => match[0].length + 1)));
-export function resultsMessage(request: Pick<StudioRequest, 'task' | 'request'>, outcomes: Outcome[], limits: StudioLimits = DEFAULT_LIMITS) {
+export function resultsMessage(request: Pick<StudioRequest, 'task' | 'request'>, outcomes: Outcome[], limits: StudioLimits = DEFAULT_LIMITS, ref?: string) {
   const message = redactCredentials(renderResults(request, outcomes));
   // Titles and notes echo request fields; the whole message, not only bodies, stays inside the cap.
-  return Buffer.byteLength(message) <= limits.turnBytes + 16 * 1024 ? message : protocolErrorMessage(request.task, 'the results would exceed the turn limit; ask for fewer or smaller operations');
+  return Buffer.byteLength(message) <= limits.turnBytes + 16 * 1024 ? message : protocolErrorMessage(request.task, 'the results would exceed the turn limit; ask for fewer or smaller operations', ref);
 }
 function renderResults(request: Pick<StudioRequest, 'task' | 'request'>, outcomes: Outcome[]) {
   const sections = outcomes.map(outcome => {
@@ -251,19 +254,22 @@ interface LedgerEntry { turn: string; message: string; at: string; state?: 'clai
 interface LedgerSource { task: string; requests: Record<string, LedgerEntry> }
 export class StudioLedger {
   declare file: string; declare lockFile: string; declare sources: Record<string, LedgerSource>; declare issued: Record<string, string>;
+  /** Digests of messages `studio step` wrote into a composer, for you to send: a watcher never offers these. */
+  declare byHand: string[];
   constructor(directory: string) {
     privateDirectory(directory);
     this.file = path.join(directory, 'studio-ledger.json'); this.lockFile = path.join(directory, 'studio.lock');
-    this.sources = {}; this.issued = {};
+    this.sources = {}; this.issued = {}; this.byHand = [];
     try {
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (object(parsed) && object(parsed.sources)) this.sources = parsed.sources as Record<string, LedgerSource>;
       if (object(parsed) && object(parsed.issued)) this.issued = parsed.issued as Record<string, string>;
+      if (object(parsed) && Array.isArray(parsed.byHand)) this.byHand = parsed.byHand.filter((item: unknown) => typeof item === 'string');
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Fault(500, 'studio_ledger', 'Studio ledger is unreadable; move it aside to start over'); }
   }
   save() {
     const temporary = `${this.file}.${process.pid}.tmp`;
-    try { fs.writeFileSync(temporary, JSON.stringify({ sources: this.sources, issued: this.issued }), { mode: 0o600, flag: 'wx' }); const fd = fs.openSync(temporary, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(temporary, this.file); }
+    try { fs.writeFileSync(temporary, JSON.stringify({ sources: this.sources, issued: this.issued, byHand: this.byHand }), { mode: 0o600, flag: 'wx' }); const fd = fs.openSync(temporary, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(temporary, this.file); }
     finally { fs.rmSync(temporary, { force: true }); }
   }
   /** One step at a time per state directory. A lock left by a dead process is taken over. */
@@ -301,7 +307,9 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
   if (bound && task !== bound) return { state: 'refused', task: bound, error: `The request names task ${task}, but this conversation is bound to ${bound}` };
   const source = ledger.sources[sourceKey] ?? { task, requests: {} };
   const requestId = decision.state === 'request' ? decision.request.request : `protocol-error-${turnDigest.slice(0, 12)}`;
-  const seen = source.requests[requestId];
+  // A correction for a reused id is kept under its own key; finding it means this exact conversation was answered before.
+  const corrected = source.requests[`${requestId}~${turnDigest.slice(0, 12)}`];
+  const seen = corrected?.turn === turnDigest ? corrected : source.requests[requestId];
   if (seen && seen.turn === turnDigest) {
     if (seen.state === 'claimed') return { state: 'refused', task, request: requestId, error: `Request ${requestId} started earlier but never finished; nothing reruns automatically. Ask Gemini for a new request id` };
     if (prompt.pending === seen.message) return { state: 'already_staged', task, request: requestId };
@@ -318,7 +326,7 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
     // Claim durably before running, so a crash cannot lead to a silent second run.
     source.requests[requestId] = { turn: turnDigest, message: '', at: new Date().toISOString(), state: 'claimed' }; ledger.sources[sourceKey] = source; ledger.save();
     const outcomes = await execute(decision.request, bench(), limits);
-    message = resultsMessage(decision.request, outcomes, limits); ops = outcomes.map(({ id, op, ok }) => ({ id, op, ok }));
+    message = resultsMessage(decision.request, outcomes, limits, turnDigest.slice(0, 12)); ops = outcomes.map(({ id, op, ok }) => ({ id, op, ok }));
   }
   const key = seen ? `${requestId}~${turnDigest.slice(0, 12)}` : requestId;
   if (!options.dryRun) { source.requests[key] = { turn: turnDigest, message, at: new Date().toISOString(), state: 'done' }; ledger.sources[sourceKey] = source; ledger.save(); }

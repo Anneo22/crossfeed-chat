@@ -300,3 +300,20 @@ test('the user global git excludes hide files too, and a git failure shows nothi
   fs.renameSync(path.join(f.root, '.git'), path.join(f.root, 'git-moved'));
   assert.throws(() => visibleFiles(f.root), /nothing is shown/);
 });
+
+test('a correction for a reused request id is found again, not issued anew', async t => {
+  const f = fixture(t); await issue(f);
+  const first = ask([{ id: 'a', op: 'list' }], 'r1');
+  fs.writeFileSync(f.file, conversation(first));
+  await step(f);
+  const results = pendingOf(f.file);
+  const reused = [...first, { text: results, role: 'user' }, { text: requestBlock({ task: TASK, request: 'r1', ops: [{ id: 'b', op: 'list' }] }), role: 'model', finishReason: 'STOP' }];
+  fs.writeFileSync(f.file, conversation(reused));
+  const corrected = await step(f);
+  assert.equal(corrected.summary.state, 'protocol_error'); assert.match(pendingOf(f.file), /already used/);
+  const correction = pendingOf(f.file);
+  // AI Studio re-saved the chat with an empty composer: the same correction comes back from the record.
+  fs.writeFileSync(f.file, conversation(reused));
+  const again = await step(f);
+  assert.equal(again.summary.state, 'restage'); assert.equal(pendingOf(f.file), correction);
+});
