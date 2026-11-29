@@ -330,6 +330,19 @@ The watcher reads Drive only after AI Studio has been quiet for 15 seconds, beca
 
 AI Studio saves a chat to Drive only after you allow it once ("Save your conversations in Google Drive"); it saves a finished answer about half a minute after it ends.
 
+### On Linux
+
+The same steps work with Chromium or Brave on Linux; nothing is macOS-only except the optional ChatGPT service. A start from nothing, with Node 24.18 or newer:
+
+```sh
+git clone https://github.com/Anneo22/crossfeed-chat && cd crossfeed-chat && npm ci
+npm install -g @googleworkspace/cli          # provides gws
+gws auth login -s drive                      # the Google account you use in AI Studio
+node src/cli.ts studio instructions --root /path/to/repo
+```
+
+Paste the instructions into a new AI Studio chat with your question and press Run. Then load `extension-studio/` with **Load unpacked** on `chrome://extensions` or `brave://extensions` (Developer mode on), start `studio watch` as above, paste `node src/cli.ts studio token` into the extension's options, and allow the chat from the extension's icon. Recent Google Chrome builds ignore the `--load-extension` command-line flag; **Load unpacked** still works.
+
 ### Accounts
 
 Drive access goes through the Google Workspace CLI, `gws` (Homebrew `googleworkspace-cli`; not an officially supported Google product), signed in to the same Google account as AI Studio; Crossfeed never handles the OAuth credentials. To keep that account apart from your usual gws sign-in, give it its own folder: `GOOGLE_WORKSPACE_CLI_CONFIG_DIR=~/.config/gws-studio gws auth login -s drive` once, then pass `--gws-config ~/.config/gws-studio` to `studio list`, `step` and `watch`. On Linux, install gws from its releases or npm (`@googleworkspace/cli`). `--file PATH` works on a downloaded conversation file instead. `--dry-run` reports what would run without running or writing anything, and `--print` also prints the staged message.
