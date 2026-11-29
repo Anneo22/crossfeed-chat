@@ -269,7 +269,7 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
   const turnDigest = digest(`${decision.turn.index}\0${decision.turn.text}`);
   const task = decision.state === 'request' ? decision.request.task : bound;
   if (!task) return { state: 'refused', error: 'The request has no valid task id and this conversation is not bound to a task; pass --task' };
-  // The owner, not the model, authorizes a task: it must come from studio instructions on this host or from --task.
+  // A person, not the model, authorizes a task: its id comes from studio instructions on this host or from --task.
   if (!bound && !ledger.issued[task]) return { state: 'refused', task, error: `Task ${task} was not issued by studio instructions here; pass --task ${task} if you started it` };
   if (bound && task !== bound) return { state: 'refused', task: bound, error: `The request names task ${task}, but this conversation is bound to ${bound}` };
   const source = ledger.sources[sourceKey] ?? { task, requests: {} };

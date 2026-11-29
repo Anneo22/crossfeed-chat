@@ -215,7 +215,7 @@ test('review regressions: terminal top-level blocks only, real drafts, owner-iss
   assert.equal(parsePrompt(JSON.stringify(attachment)).pendingEmpty, false);
   assert.equal(parsePrompt(conversation([])).pendingEmpty, true);
 
-  // A task the owner never issued does not bind the conversation.
+  // A task that studio instructions never issued does not bind the conversation.
   fs.writeFileSync(f.file, conversation(ask([{ op: 'list' }], 'r1', 'cf-Foreign123')));
   const foreign = await step(f);
   assert.equal(foreign.summary.state, 'refused'); assert.match(foreign.summary.error, /not issued/);
