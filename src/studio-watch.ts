@@ -16,8 +16,8 @@ import type { StudioPrompt } from './studio.ts';
 
 export interface Continuation {
   id: string; prompt: string; request: string; sha256: string; bytes: number; message: string; header: string;
-  /** The conversation this message answers: how many turns it had, a digest of them, and the Drive version last seen unchanged. */
-  count: number; identity: string; version: string;
+  /** The conversation this message answers: how many turns it had and a digest of them. */
+  count: number; identity: string;
   state: 'ready' | 'claimed' | 'authorized' | 'submitted' | 'failed' | 'uncertain'; created_at: number; claimed_at?: number; reported_at?: number; detail?: string;
 }
 export interface WatchOptions {
@@ -29,7 +29,7 @@ export type TickResult = 'waiting' | 'final' | 'paused' | 'limit';
 const same = (saved: string, sent: string) => saved === sent || saved.trimEnd() === sent.trimEnd();
 const sha = (text: string) => createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
 // Thoughts are already left out by parsePrompt, so re-saving or re-thinking an answer does not change it.
-const digest = (prompt: StudioPrompt, count = prompt.turns.length) => sha(JSON.stringify(prompt.turns.slice(0, count).map(turn => [turn.role, turn.text])));
+const digest = (prompt: StudioPrompt, count = prompt.turns.length) => sha(JSON.stringify(prompt.turns.slice(0, count).map(turn => [turn.role, turn.text, turn.finishReason ?? null])));
 
 export function extensionToken(directory: string) {
   privateDirectory(directory);
@@ -97,8 +97,10 @@ export class StudioWatch {
     if (current) {
       const kept = prompt.turns.length >= current.count && digest(prompt, current.count) === current.identity;
       const after = kept ? prompt.turns.slice(current.count) : [];
-      if (kept && after.length === 0) { current.version = meta.version; this.save(); this.lastVersion = meta.version; return 'waiting'; }
+      if (kept && after.length === 0) { this.lastVersion = meta.version; return 'waiting'; }
       if (kept && after[0].role === 'user' && same(after[0].text, current.message)) {
+        // Delivered, by the extension or by hand: this conversation never gets this message again.
+        if (!this.handed.includes(current.identity)) this.handed.push(current.identity);
         this.note({ event: 'delivered', request: current.request });
         this.current = null; this.save();
       } else if (current.state === 'ready') {
@@ -117,13 +119,15 @@ export class StudioWatch {
       this.note({ event: plan.state, request: plan.request, error: plan.error });
       return 'waiting';
     }
-    const message = plan.state === 'already_staged' ? prompt.pending : plan.message!;
+    // Results a manual `studio step` already put in the composer are yours to send; the watcher only waits for them.
+    if (plan.state === 'already_staged') { this.note({ event: 'already_staged', request: plan.request }); return 'waiting'; }
+    const message = plan.message!;
     const identity = digest(prompt);
     if (this.handed.includes(identity)) { this.pause('a message for this exact conversation was already handed to the extension once; check the chat'); return 'paused'; }
     if (this.turns >= this.options.maxTurns) { this.note({ event: 'limit', turns: this.turns }); return 'limit'; }
     this.turns++;
     this.current = { id: randomBytes(16).toString('base64url'), prompt: drive.id, request: plan.request!, sha256: sha(message), bytes: Buffer.byteLength(message), message,
-      header: message.split('\n')[0], count: prompt.turns.length, identity, version: meta.version, state: 'ready', created_at: now() };
+      header: message.split('\n')[0], count: prompt.turns.length, identity, state: 'ready', created_at: now() };
     this.save();
     this.note({ event: 'staged', request: plan.request, state: plan.state, ops: plan.ops, turn: this.turns });
     return 'waiting';
@@ -149,14 +153,9 @@ export class StudioWatch {
     check(!this.paused && current && current.id === id && current.state === 'claimed' && this.options.now() - current.claimed_at! <= this.options.claimTimeoutMs, 'Not authorized', 409, 'studio_authorize');
     let unchanged = false;
     try {
-      const meta = this.options.drive.meta();
-      if (meta.version === current.version) unchanged = true;
-      else {
-        // A save since the offer is fine only if it changed nothing but the composer, and the composer holds nothing or this message.
-        const prompt = parsePrompt(this.options.drive.download());
-        unchanged = prompt.turns.length === current.count && digest(prompt) === current.identity && (prompt.pendingEmpty || prompt.pending === current.message);
-        if (unchanged) current.version = meta.version;
-      }
+      // Read the conversation itself, never a cached version: same turns, same finished answer, an empty composer with nothing attached.
+      const prompt = parsePrompt(this.options.drive.download());
+      unchanged = prompt.turns.length === current.count && digest(prompt) === current.identity && prompt.pendingEmpty;
     } catch {}
     if (!unchanged) { this.pause('the conversation changed on Drive after the message was prepared, or Drive could not be checked; nothing was submitted'); }
     check(unchanged, 'Not authorized: the conversation changed', 409, 'studio_authorize');

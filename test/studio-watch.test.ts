@@ -56,8 +56,8 @@ test('the watcher prepares each request once, never writes Drive, hands it out o
   assert.throws(() => watch.claim(offer.id), /not available/);
   assert.equal(watch.next().continuation, null);
   assert.throws(() => watch.authorize('other'), /Not authorized/);
-  // The extension typed the message and AI Studio saved its composer: still the same conversation.
-  f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: claimed.message, role: 'user' }]; });
+  // A save that changed nothing (AI Studio re-saving the open chat) does not block Run.
+  f.fake.save(data => { data.runSettings.temperature = 0.4; });
   watch.authorize(offer.id);
   assert.throws(() => watch.authorize(offer.id), /Not authorized/);
   watch.report(offer.id, 'submitted', undefined);
@@ -173,7 +173,7 @@ test('review regressions: offers bind to the exact conversation; edits withdraw 
 });
 
 test('authorization re-reads Drive: a changed conversation, a draft or an unreachable Drive refuses Run', async t => {
-  for (const change of ['turn', 'draft', 'offline'] as const) {
+  for (const change of ['turn', 'draft', 'offline', 'attachment', 'message-with-attachment', 'unfinished', 'draft-seen-first'] as const) {
     const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
     f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
     await watch.tick();
@@ -181,7 +181,12 @@ test('authorization re-reads Drive: a changed conversation, a draft or an unreac
     // Within the quiet period the watcher has not read these yet; authorization still sees them.
     if (change === 'turn') f.fake.save(userTurn('a competing question'));
     if (change === 'draft') f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: 'half a thought', role: 'user' }]; });
-    if (change === 'offline') f.fake.drive.meta = () => { throw new Error('offline'); };
+    if (change === 'offline') f.fake.drive.download = () => { throw new Error('offline'); };
+    if (change === 'attachment') f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user', driveImage: { id: 'img' } }]; });
+    if (change === 'message-with-attachment') f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: watch.current!.message, role: 'user' }, { role: 'user', inlineData: { mimeType: 'image/png' } }]; });
+    if (change === 'unfinished') f.fake.save(data => { delete data.chunkedPrompt.chunks.at(-1).finishReason; });
+    // The watcher read the draft before authorization: no cached version may wave it through.
+    if (change === 'draft-seen-first') { f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: 'my note', role: 'user' }]; }); assert.equal(await watch.tick(), 'waiting'); }
     assert.throws(() => watch.authorize(offer.id), /Not authorized/, change);
     assert.match(watch.paused!, /changed on Drive|could not be checked/);
   }
@@ -202,7 +207,7 @@ test('the watcher waits for AI Studio to finish saving before it reads', async t
 // ---- The extension: the real background worker and controller, a fake page and chrome, and a real watcher endpoint.
 function page(options: { composer?: string; generating?: boolean; attachment?: boolean } = {}) {
   const clicks: string[] = [];
-  const state = { generating: !!options.generating, attachment: !!options.attachment };
+  const state = { generating: !!options.generating, attachment: !!options.attachment, focusStolen: false };
   const box = { querySelector: () => state.attachment ? {} : null };
   const composer = { value: options.composer ?? '', getAttribute: (name: string) => name === 'aria-label' ? 'Enter a prompt' : null, closest: () => box };
   const run = { disabled: false, get textContent() { return state.generating ? 'progress_activity Stop' : 'Run keyboard_return'; }, getAttribute: (name: string) => name === 'aria-label' && !state.generating ? 'Run' : null,
@@ -234,21 +239,21 @@ async function extension(t: import('node:test').TestContext) {
     storage: { local: area(local), session: area(session) },
   };
   // A fetch that can be held, to land a revoke while the watcher is being asked.
-  let gate: Promise<void> | null = null;
-  const slowFetch = async (...args: Parameters<typeof fetch>) => { if (gate && String(args[0]).endsWith('/studio/authorize')) await gate; return fetch(...args); };
+  let gate: Promise<void> | null = null, gated = '/studio/authorize';
+  const slowFetch = async (...args: Parameters<typeof fetch>) => { if (gate && String(args[0]).endsWith(gated)) await gate; return fetch(...args); };
   load('background.js', { chrome, fetch: slowFetch, Date, Promise, JSON, Object, Error });
   const studio = load('controller.js', {}).CrossfeedStudio;
   const tab = (id: number, view: ReturnType<typeof page>, before?: (message: any) => void) => {
     let clock = 0;
     const env = {
       doc: view.doc, location: { pathname: `/u/6/prompts/${ID}` }, now: () => clock, sleep: async (ms: number) => { clock += ms; },
-      insert: (element: any, text: string) => { element.value = text; }, sha256: async (text: string) => sha(text),
+      insert: (element: any, text: string) => { if (view.state.focusStolen) return false; element.value = text; return true; }, sha256: async (text: string) => sha(text),
       send: (message: any) => { before?.(message); return new Promise(resolve => { const sync = listener(message, { id: 'ext', url: `https://aistudio.google.com/u/6/prompts/${ID}`, tab: { id } }, resolve); if (sync === false) resolve(null); }); },
     };
     return { env };
   };
   const self = (message: any) => new Promise(resolve => listener(message, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
-  return { f, watch, local, session, open, studio, tab, self, hold: (value: Promise<void> | null) => { gate = value; } };
+  return { f, watch, local, session, open, studio, tab, self, hold: (value: Promise<void> | null, route = '/studio/authorize') => { gate = value; gated = route; } };
 }
 async function staged(x: Awaited<ReturnType<typeof extension>>) {
   x.f.fake.say('user', 'Go'); x.f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
@@ -260,7 +265,7 @@ test('the extension claims, writes into the empty composer and presses Run exact
   const x = await extension(t); const message = await staged(x);
   const view = page(); const one = x.tab(1, view);
   let typed = '';
-  const watched = x.tab(1, view, msg => { if (msg.type === 'permit') typed = view.composer.value; });
+  const watched = x.tab(1, view, msg => { if (msg.type === 'report') typed = view.composer.value || typed; if (msg.type === 'registered' && view.composer.value) typed = view.composer.value; });
   assert.equal(await x.studio.cycle(watched.env), 'submitted');
   assert.equal(typed, message);
   assert.deepEqual(view.clicks, ['run']); assert.equal(x.session.inflight, undefined); assert.equal(x.watch.current!.state, 'submitted');
@@ -370,4 +375,53 @@ test('a paused watch exits 2, and a failed start releases the lock', async t => 
   t.after(() => new Promise(resolve => blocker.close(resolve)));
   await assert.rejects(studioMain(['watch', '--root', f.root, '--drive', ID, '--state-dir', path.dirname(f.directory), '--port', String(port + 1)], {}, { log: () => {}, runner: f.fake.runner, sleep: async () => {} }));
   assert.equal(fs.existsSync(path.join(f.directory, 'studio.lock')), false);
+});
+
+test('review 3: the extension never submits a matching draft, never writes where focus is not, and needs one composer', async t => {
+  const x = await extension(t); const message = await staged(x);
+  // A person's text identical to the message is still theirs.
+  const same = page({ composer: message });
+  assert.equal(await x.studio.cycle(x.tab(1, same).env), 'draft_present'); assert.deepEqual(same.clicks, []);
+  // Two composers on the page: nothing is chosen.
+  const twin = page(); const doc = twin.doc as any; const all = doc.querySelectorAll;
+  doc.querySelectorAll = (selector: string) => selector === 'button' ? all(selector) : [twin.composer, { ...twin.composer }];
+  assert.equal(await x.studio.cycle(x.tab(1, twin).env), 'no_composer');
+  assert.equal(x.watch.current!.state, 'ready');
+  // Focus moved elsewhere: nothing is written, nothing pressed, and the watcher pauses.
+  const stolen = page(); stolen.state.focusStolen = true;
+  assert.equal(await x.studio.cycle(x.tab(1, stolen).env), 'failed');
+  assert.equal(stolen.composer.value, ''); assert.deepEqual(stolen.clicks, []);
+  assert.match(x.watch.paused!, /could not be focused/);
+});
+
+test('review 3: a chat revoked while the watcher hands out the message never receives it', async t => {
+  const x = await extension(t); await staged(x);
+  let release!: () => void;
+  x.hold(new Promise<void>(resolve => { release = resolve; }), '/studio/claim');
+  const view = page();
+  const one = x.tab(1, view, msg => { if (msg.type === 'claim') setTimeout(async () => { await x.self({ type: 'unregister', prompt: ID }); release(); }, 20); });
+  assert.equal(await x.studio.cycle(one.env), 'claim_refused');
+  assert.equal(view.composer.value, ''); assert.equal(x.session.inflight, undefined);
+  assert.match(x.watch.paused!, /revoked/);
+});
+
+test('review 3: results never move to an edited conversation, and a manual delivery is never repeated', async t => {
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
+  await watch.tick();
+  assert.match(watch.current!.message, /hello watcher/);
+  // An earlier turn is edited, the request left as it was: the old results are not offered again.
+  f.fake.save(data => { data.chunkedPrompt.chunks[0].text = 'Go, but differently'; });
+  await watch.tick();
+  assert.doesNotMatch(watch.current!.message, /hello watcher/); assert.match(watch.current!.message, /already used/);
+
+  const g = fixture(t); const other = g.make(); t.after(() => other.close());
+  g.fake.say('user', 'Go'); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  await other.tick();
+  const message = other.current!.message;
+  g.fake.save(userTurn(message));
+  await other.tick(); assert.equal(other.current, null);
+  // Rewound to before the manual submission: the same message is not offered a second time.
+  g.fake.save(data => { data.chunkedPrompt.chunks.pop(); });
+  assert.equal(await other.tick(), 'paused'); assert.match(other.paused!, /already handed/);
 });

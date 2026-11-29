@@ -35,13 +35,14 @@ async function handle(message, tab) {
   if (inflight && !(await tabExists(inflight.tab))) { await release(inflight, 'the tab holding the message closed'); inflight = null; }
   const mine = inflight && tab !== undefined && inflight.tab === tab;
   switch (message && message.type) {
-    case 'next': return watcher('/studio/next');
     case 'inflight': return mine ? { mine: true, inflight } : inflight ? { other: true } : {};
     case 'claim': {
       if (tab === undefined || inflight) return { ok: false, error: 'busy' };
       if (!(await allowed(message.prompt))) return { ok: false, error: 'not_allowed' };
       const claim = await watcher('/studio/claim', { id: message.id });
       if (!claim.ok || !claim.body || claim.body.sha256 !== message.sha256 || typeof claim.body.message !== 'string') return { ok: false, error: 'refused' };
+      // Revoked while the watcher answered: the message is not passed on, and the watcher hears why.
+      if (!(await allowed(message.prompt))) { await watcher('/studio/report', { id: message.id, outcome: 'failed', detail: 'the chat was revoked while Crossfeed took the message' }); return { ok: false, error: 'not_allowed' }; }
       await setInflight({ id: message.id, tab, prompt: message.prompt, sha256: claim.body.sha256, phase: 'claimed', at: Date.now() });
       return { ok: true, message: claim.body.message };
     }
@@ -78,7 +79,8 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   const type = message && message.type, tab = fromStudio ? sender.tab.id : undefined;
   if (!fromStudio && ['claim', 'permit', 'report', 'inflight'].includes(type)) return false;
   if (fromStudio && ['register', 'unregister'].includes(type)) return false;
-  const run = ['registered', 'register', 'unregister'].includes(type) ? registrations(() => register(message)) : serial(() => handle(message, tab));
+  // Reading the watcher's status and the allowlist never waits behind a claim or a permit.
+  const run = type === 'next' ? watcher('/studio/next') : ['registered', 'register', 'unregister'].includes(type) ? registrations(() => register(message)) : serial(() => handle(message, tab));
   run.then(reply, () => reply({ error: 'failed' }));
   return true;
 });

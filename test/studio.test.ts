@@ -229,7 +229,7 @@ test('review regressions: terminal top-level blocks only, real drafts, owner-iss
   const ledger = JSON.parse(fs.readFileSync(ledgerFile, 'utf8'));
   const turn = prompt.turns.at(-1)!;
   const { createHash } = await import('node:crypto');
-  ledger.sources['file:' + fs.realpathSync(f.file)] = { task: TASK, requests: { r1: { turn: createHash('sha256').update(`${turn.index}\0${turn.text}`).digest('hex'), message: '', at: 'x', state: 'claimed' } } };
+  ledger.sources['file:' + fs.realpathSync(f.file)] = { task: TASK, requests: { r1: { turn: createHash('sha256').update(JSON.stringify(prompt.turns.filter(item => item.index <= turn.index).map(item => [item.role, item.text]))).digest('hex'), message: '', at: 'x', state: 'claimed' } } };
   fs.writeFileSync(ledgerFile, JSON.stringify(ledger), { mode: 0o600 });
   const interrupted = await step(f);
   assert.equal(interrupted.summary.state, 'refused'); assert.match(interrupted.summary.error, /never finished/);
@@ -292,6 +292,11 @@ test('the user global git excludes hide files too, and a git failure shows nothi
   fs.writeFileSync(path.join(f.root, 'mine.localsecret'), 'x\n');
   assert.equal(spawnSync('/usr/bin/git', ['-C', f.root, 'config', 'core.excludesFile', path.join(f.root, 'repo-ignore')]).status, 0);
   assert.equal(visibleFiles(f.root).has('mine.localsecret'), false);
+  // An excludes file whose name ends in spaces is used as named, not trimmed into another file.
+  fs.writeFileSync(path.join(f.root, 'spaced-ignore  '), '*.spaced\n');
+  fs.writeFileSync(path.join(f.root, 'note.spaced'), 'x\n');
+  assert.equal(spawnSync('/usr/bin/git', ['-C', f.root, 'config', 'core.excludesFile', path.join(f.root, 'spaced-ignore  ')]).status, 0);
+  assert.equal(visibleFiles(f.root).has('note.spaced'), false);
   fs.renameSync(path.join(f.root, '.git'), path.join(f.root, 'git-moved'));
   assert.throws(() => visibleFiles(f.root), /nothing is shown/);
 });

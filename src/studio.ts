@@ -121,7 +121,10 @@ export function visibleFiles(root: string): Set<string> {
   const env = { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', HOME: process.env.HOME ?? '', XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
   const git = (args: string[], extra: Record<string, string> = {}) => spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: { ...env, ...extra } });
   // Only the excludes file is taken from the user's git config (the repository's setting wins over the global one, as in git); nothing else from it runs here.
-  const excludes = git(['config', '--path', '--get', 'core.excludesFile']).stdout?.trim();
+  const lookup = git(['config', '--path', '--get', 'core.excludesFile']);
+  // Exit 1 means unset; anything else is a config git cannot read, so nothing is shown. The value is kept exactly, spaces included.
+  check(lookup.status === 0 || lookup.status === 1, 'Git could not read its configuration, so nothing is shown', 503, 'studio_git');
+  const excludes = lookup.status === 0 ? lookup.stdout.replace(/\r?\n$/, '') : '';
   const result = git(['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...(excludes ? ['-c', `core.excludesFile=${excludes}`] : []), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { GIT_CONFIG_GLOBAL: '/dev/null' });
   // Fail closed: without git's own list nothing is shown.
   check(result.status === 0, 'Git could not list the repository, so nothing is shown', 503, 'studio_git');
@@ -286,7 +289,8 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
   const bound = ledger.sources[sourceKey]?.task ?? options.task;
   if (decision.state === 'final') return { state: 'final', task: bound, final: decision.text };
   if (decision.state !== 'request' && decision.state !== 'invalid') return { state: decision.state, task: bound };
-  const turnDigest = digest(`${decision.turn.index}\0${decision.turn.text}`);
+  // Results belong to the whole conversation that asked for them: editing any earlier turn makes them someone else's.
+  const turnDigest = digest(JSON.stringify(prompt.turns.filter(turn => turn.index <= decision.turn.index).map(turn => [turn.role, turn.text])));
   const task = decision.state === 'request' ? decision.request.task : bound;
   if (!task) return { state: 'refused', error: 'The request has no valid task id and this conversation is not bound to a task; pass --task' };
   // A person, not the model, authorizes a task: its id comes from studio instructions on this host or from --task.

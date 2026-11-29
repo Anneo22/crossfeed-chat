@@ -2,8 +2,6 @@ const chat = document.getElementById('chat'), toggle = document.getElementById('
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 let who = null;
 try { who = await chrome.tabs.sendMessage(tab.id, { type: 'whoami' }); } catch {}
-const next = await chrome.runtime.sendMessage({ type: 'next' });
-watcherLine.textContent = next && next.ok ? `Watcher: ${next.body.state}${next.body.paused ? ` (${next.body.paused})` : ''}, watching ${next.body.prompt}` : `Watcher not reachable (${next && next.body ? next.body.error || next.status : 'no answer'}). Start crossfeed-chat studio watch and set the token.`;
 if (!who || !who.prompt) chat.textContent = 'Open a saved AI Studio chat (its address ends in /prompts/<id>) to allow it.';
 else {
   const render = registered => {
@@ -14,3 +12,6 @@ else {
   };
   render((await chrome.runtime.sendMessage({ type: 'registered', prompt: who.prompt })).registered);
 }
+// The allow/stop switch is shown first; the watcher's status follows when it answers.
+const next = await chrome.runtime.sendMessage({ type: 'next' });
+watcherLine.textContent = next && next.ok ? `Watcher: ${next.body.state}${next.body.paused ? ` (${next.body.paused})` : ''}, watching ${next.body.prompt}` : `Watcher not reachable (${next && next.body ? next.body.error || next.status : 'no answer'}). Start crossfeed-chat studio watch and set the token.`;

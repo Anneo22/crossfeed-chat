@@ -16,16 +16,19 @@
   function label(element) {
     return String((element.getAttribute && element.getAttribute('aria-label')) || element.textContent || '').replace(/\s+/g, ' ').trim();
   }
+  // Exactly one match or none: two composers or two Run buttons mean the page is not the one this was written for.
+  function only(list) { const unique = [...new Set(list)]; return unique.length === 1 ? unique[0] : null; }
   function findComposer(doc) {
-    return doc.querySelector('textarea[aria-label="Enter a prompt"]')
-      || doc.querySelector('ms-prompt-input-wrapper textarea')
-      || doc.querySelector('ms-chunk-input textarea')
-      || [...doc.querySelectorAll('textarea')].find(area => /prompt/i.test(String(area.getAttribute('placeholder') || area.getAttribute('aria-label') || ''))) || null;
+    for (const selector of ['textarea[aria-label="Enter a prompt"]', 'ms-prompt-input-wrapper textarea', 'ms-chunk-input textarea']) {
+      const found = [...doc.querySelectorAll(selector)];
+      if (found.length) return only(found);
+    }
+    return only([...doc.querySelectorAll('textarea')].filter(area => /prompt/i.test(String(area.getAttribute('placeholder') || area.getAttribute('aria-label') || ''))));
   }
   function buttons(doc) { return [...doc.querySelectorAll('button')]; }
   function findRun(doc) {
-    return buttons(doc).find(button => button.getAttribute('aria-label') === 'Run')
-      || buttons(doc).find(button => /^Run(\s|$)/.test(label(button)) && !/settings/i.test(label(button))) || null;
+    const exact = buttons(doc).filter(button => button.getAttribute('aria-label') === 'Run');
+    return exact.length ? only(exact) : only(buttons(doc).filter(button => /^Run(\s|$)/.test(label(button)) && !/settings/i.test(label(button))));
   }
   function busy(doc) {
     return buttons(doc).some(button => /(^|\s)Stop$/.test(label(button)) || /Cancel generation/i.test(label(button)));
@@ -58,9 +61,8 @@
     if (busy(env.doc)) return 'busy';
     const composer = findComposer(env.doc);
     if (!composer) return 'no_composer';
-    // A person's draft is never touched: only an empty composer, or one already holding exactly this message, is used.
-    const ready = composer.value === '' || await env.sha256(composer.value) === offer.sha256;
-    if (!ready || attachments(composer)) return 'draft_present';
+    // Only an empty composer is used. Anything in it, even text identical to the message, is a person's and stays.
+    if (composer.value !== '' || attachments(composer)) return 'draft_present';
     const claim = await env.send({ type: 'claim', id: offer.id, prompt, sha256: offer.sha256 });
     if (!claim || !claim.ok) return 'claim_refused';
     return submit(env, prompt, offer.id, claim.message, composer);
@@ -73,15 +75,18 @@
 
   async function submit(env, prompt, id, message, composer) {
     const still = () => promptId(env.location.pathname) === prompt && findComposer(env.doc) === composer && !busy(env.doc) && !attachments(composer);
-    if (!still() || (composer.value !== '' && composer.value !== message)) return abandon(env, id, 'the page changed before Crossfeed wrote the message');
-    let wrote = false;
-    if (composer.value === '') { env.insert(composer, message); wrote = true; }
-    if (composer.value !== message) return abandon(env, id, 'the composer did not take the message exactly; check the chat');
-    const undo = async detail => { if (wrote && composer.value === message) env.insert(composer, ''); return abandon(env, id, detail); };
+    if (!still() || composer.value !== '') return abandon(env, id, 'the page changed before Crossfeed wrote the message');
+    // The permit comes before anything is written, so a refusal leaves the page exactly as it was.
+    const permit = await env.send({ type: 'permit', id });
+    if (!permit || !permit.ok) return abandon(env, id, `no permit to press Run (${permit && permit.error ? permit.error : 'no answer'})`);
+    if (!still() || composer.value !== '') return abandon(env, id, 'the page changed before Crossfeed wrote the message');
+    if (!env.insert(composer, message)) return abandon(env, id, 'the composer could not be focused; nothing was written');
+    const undo = async detail => { if (composer.value === message) env.insert(composer, ''); return abandon(env, id, detail); };
+    if (composer.value !== message) return undo('the composer did not take the message exactly; check the chat');
     const run = await waitFor(env, () => { const button = findRun(env.doc); return button && !button.disabled ? button : null; }, 5000);
     if (!run) return undo('the Run button is not available');
-    const permit = await env.send({ type: 'permit', id });
-    if (!permit || !permit.ok) return undo(`no permit to press Run (${permit && permit.error ? permit.error : 'no answer'})`);
+    const allowed = await env.send({ type: 'registered', prompt });
+    if (!allowed || !allowed.registered) return undo('the chat is no longer allowed');
     // Last look, with no waiting in between: same chat, same composer holding exactly the message, not generating, same button.
     if (!still() || composer.value !== message || findRun(env.doc) !== run || run.disabled) return undo('the page changed right before Run');
     run.click();
