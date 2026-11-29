@@ -110,13 +110,14 @@ async function watchMain(flags: WatchFlags, directory: string, runner: Runner, i
   check(Number.isInteger(maxTurns) && maxTurns >= 1 && maxTurns <= 500, '--max-turns is 1 to 500');
   const repository = fs.realpathSync(flags.root);
   const unlock = StudioLedger.lock(directory);
+  let watch: StudioWatch | undefined, server: Awaited<ReturnType<typeof serveWatch>> | undefined;
+  try {
   const sleep = io.sleep ?? (ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); io.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); }));
-  const watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns,
+  watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns,
     log: event => io.log(JSON.stringify(event)) });
-  const server = await serveWatch(watch, extensionToken(directory), port);
+  server = await serveWatch(watch, extensionToken(directory), port);
   io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'In the Crossfeed Studio extension, allow this chat; it continues the chat after each staged step.' }));
   let result: string = 'waiting', failures = 0;
-  try {
     while (!io.signal?.aborted) {
       try { result = await watch.tick(); failures = 0; }
       catch (error) {
@@ -131,9 +132,9 @@ async function watchMain(flags: WatchFlags, directory: string, runner: Runner, i
       if (flags.out) fs.writeFileSync(flags.out, watch.final + '\n', { mode: 0o600 });
       io.log(watch.final ?? '');
     }
-    return { state: result, turns: watch.turns, final: watch.final };
+    return { state: result, turns: watch.turns, final: watch.final, exitCode: result === 'final' ? 0 : result === 'limit' ? 3 : 2 };
   } finally {
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    await watch.close(); unlock();
+    try { if (server) await new Promise<void>(resolve => server!.close(() => resolve())); }
+    finally { try { await watch?.close(); } finally { unlock(); } }
   }
 }

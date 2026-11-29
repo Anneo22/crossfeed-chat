@@ -56,6 +56,9 @@ test('the watcher stages each request once, hands it out once and stops at the f
   assert.equal(claimed.message, pending);
   assert.throws(() => watch.claim(offer.id), /not available/);
   assert.equal(watch.next().continuation, null);
+  assert.throws(() => watch.authorize('other'), /Not authorized/);
+  watch.authorize(offer.id);
+  assert.throws(() => watch.authorize(offer.id), /Not authorized/);
   watch.report(offer.id, 'submitted', undefined);
   // AI Studio saves the submitted turn, then the next answer.
   f.fake.save(data => { data.chunkedPrompt.chunks.push({ text: pending, role: 'user' }); data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
@@ -84,9 +87,10 @@ test('a failed submission pauses; a human pressing Run counts as delivered; the 
   const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
   f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
   await watch.tick();
-  // AI Studio's open tab saves over the staged draft: the offer stays, the extension writes the text itself.
+  // AI Studio's open tab saves over the staged draft: the offer stays and the watcher puts the same text back.
   f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
   assert.equal(await watch.tick(), 'waiting'); assert.equal(watch.next().state, 'ready');
+  assert.equal(f.fake.state.data.chunkedPrompt.pendingInputs[0].text, watch.current!.message);
   const message = watch.current!.message;
   // A person submits it by hand.
   f.fake.save(data => { data.chunkedPrompt.chunks.push({ text: message, role: 'user' }); data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
@@ -100,7 +104,7 @@ test('a failed submission pauses; a human pressing Run counts as delivered; the 
   const g = fixture(t); const limited = new StudioWatch({ root: g.root, drive: g.fake.drive, directory: g.directory, task: TASK, maxTurns: 1, now: () => 1, log: () => {} }); t.after(() => limited.close());
   g.fake.say('user', 'Go'); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
   await limited.tick();
-  const first = limited.next().continuation!; limited.claim(first.id); limited.report(first.id, 'submitted', undefined);
+  const first = limited.next().continuation!; limited.claim(first.id); limited.authorize(first.id); limited.report(first.id, 'submitted', undefined);
   g.fake.save(data => { data.chunkedPrompt.chunks.push({ text: limited.current!.message, role: 'user' }); data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
   g.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list' }] }));
   const events: any[] = []; limited.options.log = event => events.push(event);
@@ -124,10 +128,62 @@ test('the extension endpoint needs the token and a local Host, and claims once',
   const first = await call('/studio/claim', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) });
   assert.equal(first.status, 200); assert.match((await first.json()).message, /^crossfeed-results task=cf-Watch1234 request=r1/);
   assert.equal((await call('/studio/claim', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) })).status, 409);
+  assert.equal((await call('/studio/authorize', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) })).status, 200);
+  assert.equal((await call('/studio/authorize', { method: 'POST', body: JSON.stringify({ id: next.continuation.id }) })).status, 409);
   assert.equal((await call('/studio/report', { method: 'POST', body: JSON.stringify({ id: next.continuation.id, outcome: 'submitted' }) })).status, 200);
 });
 
-// ---- The browser controller, run in a VM against a small fake page.
+test('review regressions: exact delivery after the turn, withdrawn offers, no second hand-out, unknown writes pause', async t => {
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  // Two malformed answers produce protocol-error messages with the same header.
+  f.fake.say('user', 'Go'); f.fake.say('model', block('{not json'));
+  await watch.tick();
+  const first = watch.current!;
+  assert.match(first.header, /request=protocol-error/);
+  const offer = watch.next().continuation!; watch.claim(offer.id); watch.authorize(offer.id); watch.report(offer.id, 'submitted', undefined);
+  f.fake.save(data => { data.chunkedPrompt.chunks.push({ text: first.message + '\n', role: 'user' }); data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
+  f.fake.say('model', block('{still not json'));
+  await watch.tick();
+  const second = watch.current!;
+  assert.notEqual(second.id, first.id); assert.equal(second.header, first.header);
+  const offer2 = watch.next().continuation!; watch.claim(offer2.id);
+  // A metadata-only save: the older message with the same header is not mistaken for delivery.
+  f.fake.save(data => { data.runSettings.temperature = 0.5; });
+  assert.equal(await watch.tick(), 'waiting'); assert.equal(watch.current!.state, 'claimed'); assert.equal(watch.next().continuation, null);
+  // The person writes something else instead: a claimed message pauses.
+  f.fake.save(data => { data.chunkedPrompt.chunks.push({ text: 'never mind', role: 'user' }); data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
+  assert.equal(await watch.tick(), 'paused'); assert.match(watch.paused!, /moved on/);
+
+  const g = fixture(t); const other = g.make(); t.after(() => other.close());
+  g.fake.say('user', 'Go'); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  await other.tick();
+  // An unclaimed offer is withdrawn when the person answers differently; their new turn is what counts.
+  g.fake.save(data => { data.chunkedPrompt.chunks.push({ text: 'Actually, stop.', role: 'user' }); data.chunkedPrompt.pendingInputs = [{ text: '', role: 'user' }]; });
+  assert.equal(await other.tick(), 'waiting');
+  assert.equal(other.current, null); assert.equal(g.events.some(event => event.event === 'withdrawn'), true);
+
+  // A Drive write whose outcome is unknown pauses instead of retrying.
+  const h = fixture(t); const failing = h.make(); t.after(() => failing.close());
+  h.fake.say('user', 'Go'); h.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  const upload = h.fake.drive.upload.bind(h.fake.drive);
+  h.fake.drive.upload = () => { throw new Error('network'); };
+  assert.equal(await failing.tick(), 'paused'); assert.match(failing.paused!, /could not be confirmed/);
+  h.fake.drive.upload = upload;
+});
+
+test('the watcher waits for AI Studio to finish saving before it reads', async t => {
+  const f = fixture(t);
+  let clock = Date.parse('2026-11-30T00:00:00Z');
+  const watch = new StudioWatch({ root: f.root, drive: f.fake.drive, directory: f.directory, task: TASK, now: () => clock, log: () => {} }); t.after(() => watch.close());
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  const meta = f.fake.drive.meta.bind(f.fake.drive);
+  f.fake.drive.meta = () => ({ ...meta(), modifiedTime: new Date(clock - 3000).toISOString() });
+  assert.equal(await watch.tick(), 'waiting'); assert.equal(watch.current, null);
+  f.fake.drive.meta = () => ({ ...meta(), modifiedTime: new Date(clock - 20000).toISOString() });
+  assert.equal(await watch.tick(), 'waiting'); assert.equal(watch.current!.request, 'r1');
+});
+
+// ---- The extension: the real background worker and controller, a fake page and chrome, and a real watcher endpoint.
 function page(options: { composer?: string; generating?: boolean } = {}) {
   const clicks: string[] = [];
   const state = { generating: !!options.generating };
@@ -138,71 +194,108 @@ function page(options: { composer?: string; generating?: boolean } = {}) {
   const doc = { querySelector: (selector: string) => selector.startsWith('textarea[aria-label="Enter a prompt"]') ? composer : null, querySelectorAll: (selector: string) => selector === 'button' ? [settings, run] : [composer] };
   return { doc, composer, clicks, state };
 }
-function controller() {
-  const context: Record<string, any> = {};
-  vm.runInNewContext(fs.readFileSync(new URL('../extension-studio/controller.js', import.meta.url), 'utf8'), context);
-  return context.CrossfeedStudio;
+function load(file: string, context: Record<string, any>) {
+  vm.runInNewContext(fs.readFileSync(new URL(`../extension-studio/${file}`, import.meta.url), 'utf8'), context);
+  return context;
 }
-function environment(view: ReturnType<typeof page>, offer: any, message: string, registered = true) {
-  const sent: any[] = []; let inflight: any = null; let reloads = 0; let clock = 0;
-  const env = {
-    doc: view.doc, location: { pathname: `/u/6/prompts/${ID}` }, now: () => clock, sleep: async (ms: number) => { clock += ms; },
-    reload: () => { reloads++; }, getInflight: async () => inflight, setInflight: async (value: any) => { inflight = value; },
-    setValue: (element: any, text: string) => { element.value = text; }, sha256: async (text: string) => sha(text),
-    send: async (request: any) => {
-      sent.push(request);
-      if (request.type === 'registered') return { registered };
-      if (request.type === 'next') return { ok: true, body: { continuation: offer } };
-      if (request.type === 'claim') return { ok: true, body: { message } };
-      return { ok: true };
-    },
+async function extension(t: import('node:test').TestContext) {
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  const port = 46000 + Math.floor(Math.random() * 3000);
+  const server = await serveWatch(watch, extensionToken(f.directory), port); t.after(() => new Promise(resolve => server.close(resolve)));
+  const store: Record<string, any> = { url: `http://127.0.0.1:${port}`, token: extensionToken(f.directory), registered: [ID] };
+  let listener: any;
+  const chrome = {
+    runtime: { id: 'ext', getURL: (p: string) => `chrome-extension://ext/${p}`, onMessage: { addListener: (fn: any) => { listener = fn; } } },
+    tabs: { onRemoved: { addListener: () => {} } },
+    storage: { local: {
+      get: async (keys: string[]) => Object.fromEntries(keys.filter(key => key in store).map(key => [key, structuredClone(store[key])])),
+      set: async (values: Record<string, any>) => { Object.assign(store, structuredClone(values)); },
+      remove: async (key: string) => { delete store[key]; },
+    } },
   };
-  return { env, sent, get inflight() { return inflight; }, get reloads() { return reloads; } };
+  load('background.js', { chrome, fetch, Date, Promise, JSON, Object, Error });
+  const studio = load('controller.js', {}).CrossfeedStudio;
+  const tab = (id: number, view: ReturnType<typeof page>) => {
+    let clock = 0, reloads = 0;
+    const env = {
+      doc: view.doc, location: { pathname: `/u/6/prompts/${ID}` }, now: () => clock, sleep: async (ms: number) => { clock += ms; },
+      reload: () => { reloads++; }, sha256: async (text: string) => sha(text),
+      send: (message: any) => new Promise(resolve => { const sync = listener(message, { id: 'ext', url: `https://aistudio.google.com/u/6/prompts/${ID}`, tab: { id } }, resolve); if (sync === false) resolve(null); }),
+    };
+    return { env, get reloads() { return reloads; } };
+  };
+  const self = (message: any) => new Promise(resolve => listener(message, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
+  return { f, watch, store, studio, tab, self };
+}
+async function staged(x: Awaited<ReturnType<typeof extension>>) {
+  x.f.fake.say('user', 'Go'); x.f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
+  await x.watch.tick();
+  return x.f.fake.state.data.chunkedPrompt.pendingInputs[0].text as string;
 }
 
-test('the controller claims, reloads, checks the composer and presses Run exactly once', async () => {
-  const studio = controller();
-  const message = 'crossfeed-results task=cf-Watch1234 request=r1 ops=1\nbody';
-  const offer = { id: 'c1', prompt: ID, request: 'r1', sha256: sha(message), header: message.split('\n')[0] };
-  assert.equal(studio.promptId('/u/6/prompts/new_chat'), null); assert.equal(studio.promptId(`/prompts/${ID}`), ID);
-
-  const view = page(); const e = environment(view, offer, message);
-  assert.equal(await studio.cycle(e.env), 'reloading');
-  assert.equal(e.reloads, 1); assert.equal(e.inflight.phase, 'reload'); assert.deepEqual(view.clicks, []);
-  // After the reload Drive's staged copy is in the composer.
-  view.composer.value = message;
-  assert.equal(await studio.cycle(e.env), 'submitted');
-  assert.deepEqual(view.clicks, ['run']); assert.equal(e.inflight, null);
-  assert.deepEqual(JSON.parse(JSON.stringify(e.sent.filter(request => request.type === 'report'))), [{ type: 'report', id: 'c1', outcome: 'submitted' }]);
-
-  // AI Studio saved over the staged copy: the controller writes the exact text itself.
-  const empty = page(); const e2 = environment(empty, offer, message);
-  await studio.cycle(e2.env); assert.equal(await studio.cycle(e2.env), 'submitted'); assert.deepEqual(empty.clicks, ['run']);
+test('the extension claims, reloads, checks the composer and presses Run exactly once', async t => {
+  const x = await extension(t); const message = await staged(x);
+  const view = page(); const one = x.tab(1, view);
+  assert.equal(await x.studio.cycle(one.env), 'reloading'); assert.equal(one.reloads, 1); assert.deepEqual(view.clicks, []);
+  view.composer.value = message; // Drive's staged copy after the reload
+  assert.equal(await x.studio.cycle(one.env), 'submitted');
+  assert.deepEqual(view.clicks, ['run']); assert.equal(x.store.inflight, undefined); assert.equal(x.watch.current!.state, 'submitted');
+  assert.equal(await x.studio.cycle(one.env), 'idle'); assert.deepEqual(view.clicks, ['run']);
 });
 
-test('the controller never takes a draft, never presses Run twice and refuses unknown text', async () => {
-  const studio = controller();
-  const message = 'crossfeed-results task=cf-Watch1234 request=r1 ops=1\nbody';
-  const offer = { id: 'c1', prompt: ID, request: 'r1', sha256: sha(message), header: message.split('\n')[0] };
+test('two tabs of one chat get one claim and one click', async t => {
+  const x = await extension(t); const message = await staged(x);
+  const a = page(), b = page(); const ta = x.tab(1, a), tb = x.tab(2, b);
+  const [ra, rb] = await Promise.all([x.studio.cycle(ta.env), x.studio.cycle(tb.env)]);
+  assert.deepEqual([ra, rb].sort(), ['claim_refused', 'reloading']);
+  const [winner, loser, wv, lv] = ra === 'reloading' ? [ta, tb, a, b] : [tb, ta, b, a];
+  wv.composer.value = message; lv.composer.value = message;
+  const [rw, rl] = await Promise.all([x.studio.cycle(winner.env), x.studio.cycle(loser.env)]);
+  assert.equal(rw, 'submitted'); assert.equal(rl, 'other_inflight');
+  assert.deepEqual([...a.clicks, ...b.clicks], ['run']);
+});
 
-  const typing = page({ composer: 'my own question' }); const e1 = environment(typing, offer, message);
-  assert.equal(await studio.cycle(e1.env), 'draft_present'); assert.equal(e1.sent.some(request => request.type === 'claim'), false);
+test('the extension never takes a draft, an edited message, a revoked chat or a paused watcher', async t => {
+  const x = await extension(t); const message = await staged(x);
+  const typing = page({ composer: 'my own question' });
+  assert.equal(await x.studio.cycle(x.tab(1, typing).env), 'draft_present'); assert.equal(x.watch.current!.state, 'ready');
+  assert.equal(await x.studio.cycle(x.tab(1, page({ generating: true })).env), 'busy');
+  await x.self({ type: 'unregister', prompt: ID });
+  assert.equal(await x.studio.cycle(x.tab(1, page()).env), 'not_registered');
+  await x.self({ type: 'register', prompt: ID });
 
-  const generating = page({ generating: true }); const e2 = environment(generating, offer, message);
-  assert.equal(await studio.cycle(e2.env), 'busy');
+  // The staged header survives but the body was edited: left alone, and the watcher pauses.
+  const edited = page(); const te = x.tab(1, edited);
+  assert.equal(await x.studio.cycle(te.env), 'reloading');
+  edited.composer.value = message.split('\n')[0] + '\nsomeone edited this';
+  assert.equal(await x.studio.cycle(te.env), 'failed'); assert.deepEqual(edited.clicks, []);
+  assert.match(x.watch.paused!, /exactly the staged text/);
+});
 
-  const stranger = page(); const e3 = environment(stranger, offer, message, false);
-  assert.equal(await studio.cycle(e3.env), 'not_registered');
+test('revoking the chat or a watcher timeout after the claim stops the click', async t => {
+  const x = await extension(t); const message = await staged(x);
+  const view = page(); const one = x.tab(1, view);
+  await x.studio.cycle(one.env);
+  await x.self({ type: 'unregister', prompt: ID });
+  view.composer.value = message;
+  assert.equal(await x.studio.cycle(one.env), 'failed'); assert.deepEqual(view.clicks, []);
+  assert.match(x.watch.paused!, /no permit/);
 
-  const changed = page(); const e4 = environment(changed, offer, message);
-  await studio.cycle(e4.env); changed.composer.value = 'someone else typed this';
-  assert.equal(await studio.cycle(e4.env), 'failed'); assert.deepEqual(changed.clicks, []);
+  const y = await extension(t); const message2 = await staged(y);
+  const late = page(); const tl = y.tab(1, late);
+  await y.studio.cycle(tl.env);
+  y.watch.options.claimTimeoutMs = -1; // the watcher already gave up on this claim
+  late.composer.value = message2;
+  assert.equal(await y.studio.cycle(tl.env), 'failed'); assert.deepEqual(late.clicks, []);
 
-  const reloaded = page(); const e5 = environment(reloaded, offer, message);
-  await studio.cycle(e5.env); reloaded.composer.value = message;
-  await e5.env.setInflight({ ...e5.inflight, phase: 'clicked' });
-  assert.equal(await studio.cycle(e5.env), 'failed'); assert.deepEqual(reloaded.clicks, []);
-  assert.match(e5.sent.at(-1).detail, /outcome is unknown/);
+  // A reload after the permit is reported as unknown, never retried.
+  const z = await extension(t); const message3 = await staged(z);
+  const again = page(); const ta = z.tab(1, again);
+  await z.studio.cycle(ta.env);
+  z.store.inflight.phase = 'permitted';
+  again.composer.value = message3;
+  assert.equal(await z.studio.cycle(ta.env), 'failed'); assert.deepEqual(again.clicks, []);
+  assert.match(z.watch.paused!, /outcome is unknown/);
 });
 
 test('studio watch runs to the final answer through the CLI and stops cleanly', async t => {
@@ -212,6 +305,35 @@ test('studio watch runs to the final answer through the CLI and stops cleanly', 
   await studioMain(['instructions', '--root', f.root, '--task', TASK, '--state-dir', path.dirname(f.directory)], {}, { log: () => {} });
   const result: any = await studioMain(['watch', '--root', f.root, '--drive', ID, '--task', TASK, '--state-dir', path.dirname(f.directory), '--port', String(45000 + Math.floor(Math.random() * 1000)), '--out', path.join(f.base, 'final.txt')], {},
     { log: message => logs.push(message), runner: f.fake.runner, sleep: async () => {} });
-  assert.equal(result.state, 'final'); assert.equal(fs.readFileSync(path.join(f.base, 'final.txt'), 'utf8'), 'Nothing to read.\n');
+  assert.equal(result.state, 'final'); assert.equal(result.exitCode, 0); assert.equal(fs.readFileSync(path.join(f.base, 'final.txt'), 'utf8'), 'Nothing to read.\n');
+  assert.equal(fs.existsSync(path.join(f.directory, 'studio.lock')), false);
+});
+
+test('a paused watch exits 2, and a failed start releases the lock', async t => {
+  const f = fixture(t);
+  await studioMain(['instructions', '--root', f.root, '--task', TASK, '--state-dir', path.dirname(f.directory)], {}, { log: () => {} });
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  const port = 49000 + Math.floor(Math.random() * 500);
+  let ticks = 0;
+  // The extension claims, then reports that it could not submit: the watch pauses.
+  const run = studioMain(['watch', '--root', f.root, '--drive', ID, '--task', TASK, '--state-dir', path.dirname(f.directory), '--port', String(port)], {},
+    { log: () => {}, runner: f.fake.runner, sleep: async () => {
+      ticks++;
+      if (ticks === 1) {
+        const token = fs.readFileSync(path.join(f.directory, 'extension-token'), 'utf8');
+        const next = await (await fetch(`http://127.0.0.1:${port}/studio/next`, { headers: { Authorization: `Bearer ${token}` } })).json();
+        await fetch(`http://127.0.0.1:${port}/studio/claim`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ id: next.continuation.id }) });
+        await fetch(`http://127.0.0.1:${port}/studio/report`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify({ id: next.continuation.id, outcome: 'failed', detail: 'test' }) });
+      }
+      if (ticks > 50) throw new Error('the watch never paused');
+    } });
+  const result: any = await run;
+  assert.equal(result.state, 'paused'); assert.equal(result.exitCode, 2);
+  assert.equal(fs.existsSync(path.join(f.directory, 'studio.lock')), false);
+
+  const http = await import('node:http');
+  const blocker = http.createServer({}, () => {}); await new Promise<void>(resolve => blocker.listen(port + 1, '127.0.0.1', () => resolve()));
+  t.after(() => new Promise(resolve => blocker.close(resolve)));
+  await assert.rejects(studioMain(['watch', '--root', f.root, '--drive', ID, '--state-dir', path.dirname(f.directory), '--port', String(port + 1)], {}, { log: () => {}, runner: f.fake.runner, sleep: async () => {} }));
   assert.equal(fs.existsSync(path.join(f.directory, 'studio.lock')), false);
 });

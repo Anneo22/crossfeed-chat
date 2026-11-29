@@ -71,7 +71,8 @@ interface CLIResponse { ok: boolean; status: number; json(): Promise<any> }
 interface CLIIO { fetch: (url: string, init: RequestInit) => Promise<CLIResponse>; log: (message: string) => void }
 export async function main(argv: string[] = process.argv.slice(2), env: Record<string, string | undefined> = process.env, io: CLIIO = { fetch, log: console.log }) {
   // The AI Studio bridge works on files and Drive, never on the control API, so it needs no key.
-  if (argv[0] === 'studio') { await studioMain(argv.slice(1), env, io); return; }
+  // A watch that ends paused (2) or at its turn limit (3) says so in the exit status.
+  if (argv[0] === 'studio') { const result = await studioMain(argv.slice(1), env, io); if (result && typeof result === 'object' && 'exitCode' in result && result.exitCode) process.exitCode = result.exitCode as number; return; }
   if (argv[0] === 'cancel' && argv[1]?.startsWith('-') && /^[A-Za-z0-9_-]{32}$/.test(argv[1])) argv = [argv[0], ...argv.slice(2), '--', argv[1]];
   // OAuth IDs are URL-safe and can start with a hyphen; treat the revoke ID as data.
   if (argv[0] === 'client' && argv[1] === 'revoke' && argv[2]?.startsWith('-') && argv[2] !== '--') argv = [...argv.slice(0, 2), ...argv.slice(3), '--', argv[2]];

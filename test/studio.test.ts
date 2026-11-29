@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { decide, parsePrompt, redactCredentials, withPending, validateRequest } from '../src/studio.ts';
+import { decide, parsePrompt, redactCredentials, withPending, validateRequest, visibleFiles } from '../src/studio.ts';
 import { DriveSource, PROMPT_MIME } from '../src/studio-drive.ts';
 import { studioMain } from '../src/studio-cli.ts';
 import { main } from '../src/cli.ts';
@@ -267,4 +267,22 @@ test('files git ignores stay out of list, read and search', async t => {
   assert.match(message, /### b · read scratch\/notes\.txt · not run\nrefused: That file is ignored by git/);
   assert.match(message, /src\/app\.ts:1: export const gateway = 1;/);
   assert.match(message, /\.gitignore/);
+});
+
+test('the user global git excludes hide files too, and a git failure shows nothing', async t => {
+  const f = fixture(t); await issue(f);
+  const home = path.join(f.base, 'home'); fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'global-ignore'), '*.secretnotes\n');
+  fs.writeFileSync(path.join(home, '.gitconfig'), `[core]\n\texcludesFile = ${path.join(home, 'global-ignore')}\n`);
+  fs.writeFileSync(path.join(f.root, 'plan.secretnotes'), 'gateway hidden plan\n');
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  process.env.HOME = home; delete process.env.XDG_CONFIG_HOME;
+  t.after(() => { process.env.HOME = saved.HOME; if (saved.XDG_CONFIG_HOME !== undefined) process.env.XDG_CONFIG_HOME = saved.XDG_CONFIG_HOME; });
+  fs.writeFileSync(f.file, conversation(ask([{ id: 'a', op: 'list' }, { id: 'b', op: 'search', query: 'hidden plan' }])));
+  await step(f);
+  const message = pendingOf(f.file);
+  assert.doesNotMatch(message, /secretnotes|gateway hidden plan/);
+  assert.match(message, /search "hidden plan" in \. · 0 matches/);
+  fs.renameSync(path.join(f.root, '.git'), path.join(f.root, 'git-moved'));
+  assert.throws(() => visibleFiles(f.root), /nothing is shown/);
 });

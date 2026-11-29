@@ -118,16 +118,23 @@ function cut(text: string, bytes: number) {
 
 /** Runs the request's operations one at a time through the workbench's read-only tools. */
 /** Files git shows (tracked, plus untracked that .gitignore does not hide), or undefined outside a git repository. */
-export function visibleFiles(root: string): Set<string> | undefined {
-  const result = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: root, encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024 * 1024,
-    env: { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' } });
-  return result.status === 0 ? new Set(result.stdout.split('\0').filter(Boolean)) : undefined;
+export function visibleFiles(root: string): Set<string> {
+  const env = { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', HOME: process.env.HOME ?? '', XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? '', GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
+  const git = (args: string[], extra: Record<string, string> = {}) => spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: { ...env, ...extra } });
+  // Only the user's global excludes file is taken from their git config; nothing else from it runs here.
+  const excludes = git(['config', '--global', '--get', 'core.excludesFile']).stdout?.trim();
+  const result = git(['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...(excludes ? ['-c', `core.excludesFile=${excludes}`] : []), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { GIT_CONFIG_GLOBAL: '/dev/null' });
+  // Fail closed: without git's own list nothing is shown.
+  check(result.status === 0, 'Git could not list the repository, so nothing is shown', 503, 'studio_git');
+  return new Set(result.stdout.split('\0').filter(Boolean));
 }
 
 /** Runs the request's operations one at a time through the workbench's read-only tools. Files git ignores stay out of sight. */
 export async function execute(request: StudioRequest, bench: Workbench, limits: StudioLimits = DEFAULT_LIMITS): Promise<Outcome[]> {
-  const root = bench.roots[0].id, outcomes: Outcome[] = [], visible = visibleFiles(bench.roots[0].path);
-  const shown = (file: string) => !visible || visible.has(file);
+  const root = bench.roots[0].id, outcomes: Outcome[] = [];
+  let visible: Set<string> | null = null;
+  try { visible = visibleFiles(bench.roots[0].path); } catch {}
+  const shown = (file: string) => visible !== null && visible.has(file);
   let budget = limits.turnBytes;
   for (const op of request.ops) {
     const where = op.path ?? '.';
