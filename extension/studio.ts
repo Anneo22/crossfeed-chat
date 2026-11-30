@@ -18,7 +18,8 @@ export interface StudioBrowser {
 }
 type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; cache: 'no-store'; credentials: 'omit'; redirect: 'error'; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 interface Offer { id: string; prompt: string; sha256: string }
-interface Inflight { id: string; tab: number; prompt: string; sha256: string; phase: 'claimed' | 'permitted'; at: number; url?: string }
+interface Endpoint { url: string; secret: string }
+interface Inflight { id: string; tab: number; prompt: string; sha256: string; phase: 'claimed' | 'permitted'; at: number; endpoint?: Endpoint }
 interface Page { prompt: string | null; composer: 'none' | 'many' | 'one'; empty: boolean; same: boolean; attachments: boolean; busy: boolean; run: 'none' | 'many' | 'ready' | 'disabled' }
 
 export const STUDIO_URL = 'http://127.0.0.1:4329';
@@ -38,7 +39,9 @@ export function studioPage(action: 'inspect' | 'write' | 'press' | 'clear', expe
     ...[...document.querySelectorAll<HTMLTextAreaElement>('textarea')].filter(area => /prompt/i.test(String(area.getAttribute('placeholder') || area.getAttribute('aria-label') || ''))),
   ]);
   const buttons = [...document.querySelectorAll<HTMLButtonElement>('button')];
-  const run = only(buttons.filter(button => button.getAttribute('aria-label') === 'Run' || (/^Run(\s|$)/.test(label(button)) && !/settings/i.test(label(button)))));
+  // AI Studio's own run control, or a button labelled Run: every rule must point at the same single button.
+  const run = only([...document.querySelectorAll<HTMLButtonElement>('ms-run-button button'),
+    ...buttons.filter(button => button.getAttribute('aria-label') === 'Run' || (/^Run(\s|$)/.test(label(button)) && !/settings/i.test(label(button))))]);
   const busy = buttons.some(button => /(^|\s)Stop$/.test(label(button)) || /Cancel generation/i.test(label(button)));
   const box = typeof composer === 'object' && composer.closest ? composer.closest('ms-prompt-input-wrapper, ms-chunk-input, form') : null;
   const attachments = !!(box && box.querySelector('img, video, audio, ms-media-chip, ms-file-chip, [class*="attachment"], [class*="file-chip"], [class*="media-chip"]'));
@@ -86,7 +89,8 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   sha256: (text: string) => Promise<string> = async text => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(byte => byte.toString(16).padStart(2, '0')).join('')) {
   const local = async () => {
     const stored = await browser.storage.local.get(['studioURL', 'studioToken', 'studioAllowed', 'key']);
-    return { url: typeof stored.studioURL === 'string' && /^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(stored.studioURL) ? stored.studioURL : STUDIO_URL,
+    const port = typeof stored.studioURL === 'string' && /^http:\/\/127\.0\.0\.1:\d{4,5}$/.test(stored.studioURL) ? Number(stored.studioURL.slice(17)) : 0;
+    return { url: port >= 1025 && port <= 65535 ? stored.studioURL as string : STUDIO_URL,
       // The watcher's own token, or proof of this extension's pairing with the local Crossfeed server: the pairing secret's
       // SHA-256, which the server keeps on disk and never accepts in place of the secret. The secret itself never leaves for the watcher.
       secret: typeof stored.studioToken === 'string' && stored.studioToken ? stored.studioToken : typeof stored.key === 'string' && stored.key ? await pairingProof(stored.key) : '',
@@ -94,10 +98,10 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   };
   const pairingProof = async (key: string) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const allowed = async (prompt: string) => (await local()).allowed.includes(prompt);
-  // `at` pins a message's calls to the watcher that handed it out, even if the port setting changes meanwhile.
-  async function watcher(route: string, body?: Record<string, unknown>, at?: string) {
-    const { url: current, secret } = await local();
-    const url = at ?? current;
+  // `at` pins a message's calls to the watcher that handed it out, address and credential together, whatever changes meanwhile.
+  async function watcher(route: string, body?: Record<string, unknown>, at?: Endpoint) {
+    const current = await local();
+    const { url, secret } = at ?? current;
     if (!secret) return { ok: false, status: 0, body: { error: 'no_credential' } as any };
     try {
       const response = await fetcher(url + route, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${secret}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
@@ -111,18 +115,20 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     if (documentId && injection?.documentId !== documentId) throw Error('document_changed');
     return Object.assign({}, injection?.result as any, { documentId: injection?.documentId });
   };
-  const report = async (id: string, outcome: 'submitted' | 'failed', detail: string | undefined, at: string | undefined) => {
-    await browser.storage.session.remove('studioInflight');
-    await watcher('/studio/report', { id, outcome, detail }, at);
+  // The record of a message in flight is dropped only once its watcher has the report (or no longer knows the message).
+  const report = async (id: string, outcome: 'submitted' | 'failed', detail: string | undefined, at: Endpoint | undefined) => {
+    const answer = await watcher('/studio/report', { id, outcome, detail }, at);
+    if (answer.ok || answer.status === 409 || answer.status === 404) await browser.storage.session.remove('studioInflight');
+    else await browser.storage.session.set({ studioInflight: { id, tab: -1, prompt: '', sha256: '', phase: 'permitted', at: Date.now(), endpoint: at, pending: { outcome, detail } } });
   };
   const until = async (test: () => Promise<boolean>, ms: number) => { for (let waited = 0; ; waited += 250) { if (await test()) return true; if (waited >= ms) return false; await pause(250); } };
 
-  async function submit(offer: Offer, tab: number, documentId: string, at: string): Promise<string> {
+  async function submit(offer: Offer, tab: number, documentId: string, at: Endpoint): Promise<string> {
     const claim = await watcher('/studio/claim', { id: offer.id }, at);
     if (!claim.ok || typeof claim.body?.message !== 'string' || claim.body.sha256 !== offer.sha256 || await sha256(claim.body.message) !== offer.sha256) return 'claim_refused';
     const message: string = claim.body.message;
     const mark = [...crypto.getRandomValues(new Uint8Array(12))].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    const inflight: Inflight = { id: offer.id, tab, prompt: offer.prompt, sha256: offer.sha256, phase: 'claimed', at: Date.now(), url: at };
+    const inflight: Inflight = { id: offer.id, tab, prompt: offer.prompt, sha256: offer.sha256, phase: 'claimed', at: Date.now(), endpoint: at };
     await browser.storage.session.set({ studioInflight: inflight });
     let wrote = false;
     const fail = async (detail: string) => {
@@ -167,12 +173,18 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     running = true;
     try {
       // A message still held when a pass starts was left by an extension that stopped mid-flight.
-      const { studioInflight } = await browser.storage.session.get(['studioInflight']) as { studioInflight?: Inflight };
-      if (studioInflight) { await report(studioInflight.id, 'failed', 'the extension restarted while it held a message', studioInflight.url); return 'failed'; }
+      const { studioInflight } = await browser.storage.session.get(['studioInflight']) as { studioInflight?: Inflight & { pending?: { outcome: 'submitted' | 'failed'; detail?: string } } };
+      if (studioInflight) {
+        // A report that never arrived is sent again as it was; otherwise the extension stopped mid-flight and the outcome is unknown.
+        const pending = studioInflight.pending;
+        await report(studioInflight.id, pending?.outcome ?? 'failed', pending ? pending.detail : 'the extension restarted while it held a message', studioInflight.endpoint);
+        return 'failed';
+      }
       // Nothing is sent anywhere until you allow a chat.
       if (!(await local()).allowed.length) return 'idle';
       // A POST, so Chrome always sends this extension's Origin. The address is fixed for everything this pass does.
-      const at = (await local()).url;
+      const { url, secret } = await local();
+      const at: Endpoint = { url, secret };
       const next = await watcher('/studio/next', {}, at);
       if (!next.ok) return next.status === 401 ? 'unauthorized' : 'unreachable';
       const offer: Offer | null = next.body?.continuation ?? null;

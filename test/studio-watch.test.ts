@@ -399,7 +399,7 @@ function page(options: { composer?: string; generating?: boolean; attachment?: b
   const other = { disabled: false, textContent: 'Run', getAttribute: () => null, click() { clicks.push('other'); } };
   const settings = { disabled: false, textContent: 'Run settings', getAttribute: () => null, click() { clicks.push('settings'); } };
   const twin = { value: '', getAttribute: (name: string) => name === 'placeholder' ? 'Type a prompt' : null };
-  doc.querySelectorAll = (selector: string) => selector === 'button' ? [settings, run, ...(state.extraRun ? [other] : [])]
+  doc.querySelectorAll = (selector: string) => selector === 'ms-run-button button' ? [run] : selector === 'button' ? [settings, run, ...(state.extraRun ? [other] : [])]
     : selector === 'textarea' ? [composer, ...(state.extraComposer ? [twin] : [])] : selector.startsWith('textarea[aria-label="Enter a prompt"]') ? [composer] : [];
   doc.execCommand = (command: string, _: boolean, text: string) => {
     if (doc.activeElement !== composer) return false;
@@ -610,4 +610,30 @@ test('re-review: Stop never waits behind a slow status read, and a port change m
   assert.equal(await y.studio.tick(), 'submitted');
   assert.deepEqual(view.clicks, ['run']); assert.equal(y.watch.current!.state, 'submitted');
   assert.equal(y.local.studioURL, 'http://127.0.0.1:5999');
+});
+
+test('final review: a message keeps its watcher address and credential, and a report that did not arrive is sent again', async t => {
+  let y!: Awaited<ReturnType<typeof extension>>;
+  y = await extension(t, { hold: async at => { if (at === '/studio/verify') { y.local.studioToken = 'changed-meanwhile'; y.local.studioURL = 'http://127.0.0.1:5999'; } } });
+  await y.staged();
+  const view = page(); y.tabs.set(1, view);
+  assert.equal(await y.studio.tick(), 'submitted');
+  assert.deepEqual(view.clicks, ['run']); assert.equal(y.watch.current!.state, 'submitted');
+
+  // The watcher is unreachable when the report goes out: the record stays and the next pass delivers it.
+  let down = false;
+  let z!: Awaited<ReturnType<typeof extension>>;
+  z = await extension(t, { hold: at => { if (at === '/studio/report' && down) throw new Error('unreachable'); if (at === '/studio/authorize') down = true; } });
+  await z.staged();
+  const other = page(); z.tabs.set(1, other);
+  assert.equal(await z.studio.tick(), 'submitted');
+  assert.equal(z.session.studioInflight.pending.outcome, 'submitted'); assert.equal(z.watch.current!.state, 'authorized');
+  down = false;
+  assert.equal(await z.studio.tick(), 'failed');
+  assert.equal(z.session.studioInflight, undefined); assert.equal(z.watch.current!.state, 'submitted');
+
+  // A port saved by an older version outside 1025-65535 is not used.
+  const x = await extension(t);
+  x.local.studioURL = 'http://127.0.0.1:1024';
+  assert.deepEqual(await x.studio.control({ op: 'port' }), { port: '4329' });
 });

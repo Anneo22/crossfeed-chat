@@ -649,3 +649,14 @@ test('a managed copy from before the AI Studio files still verifies; a partial o
   writeFileSync(join(f.layout.extension, 'studio.js'), 'half an update', { mode: 0o600 });
   assert.throws(() => verifyManaged(f.layout), /unexpected assets|Missing/);
 });
+
+test('the managed manifest is never read through a symbolic link', t => {
+  const f = fixture(t);
+  prepareManaged(f.layout, f.source);
+  for (const name of ['studio.js', 'popup.js', 'popup.html']) rmSync(join(f.layout.extension, name));
+  const outside = join(f.base, 'outside.json');
+  writeFileSync(outside, JSON.stringify({ host_permissions: ['https://chatgpt.com/*'] }));
+  rmSync(join(f.layout.extension, 'manifest.json'));
+  symlinkSync(outside, join(f.layout.extension, 'manifest.json'));
+  assert.throws(() => verifyManaged(f.layout), /unexpected assets|Missing|Symlink/);
+});
