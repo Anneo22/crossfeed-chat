@@ -13,6 +13,12 @@ function render(allowed: boolean) {
 }
 // The allow/stop switch comes first; the watcher's status follows when it answers.
 if (prompt) render((await studio({ op: 'allowed', prompt })).allowed);
+const number = document.querySelector('#number') as HTMLInputElement;
+number.value = (await studio({ op: 'port' })).port ?? '';
+(document.querySelector('#port') as HTMLFormElement).addEventListener('submit', async event => {
+  event.preventDefault();
+  await studio({ op: 'port', port: number.value.trim() });
+});
 (document.querySelector('#token') as HTMLFormElement).addEventListener('submit', async event => {
   event.preventDefault();
   await studio({ op: 'token', token: (document.querySelector('#value') as HTMLInputElement).value });

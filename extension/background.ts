@@ -13,13 +13,14 @@ const studioAlarm = 'crossfeed-studio-watch';
 async function setup(): Promise<void> {
   if (chrome.storage.local.setAccessLevel) await chrome.storage.local.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
   await chrome.alarms.create(alarmName, {periodInMinutes: 0.5});
-  await chrome.alarms.create(studioAlarm, {periodInMinutes: 0.5});
 }
 const ready = setup();
+// The AI Studio side starts after the shared storage restriction, with its own alarm: if that fails, the ChatGPT side is unaffected.
+const studioReady = ready.then(() => chrome.alarms.create(studioAlarm, {periodInMinutes: 0.5}));
 chrome.runtime.onMessage.addListener((message: PairingMessage, sender: Sender, sendResponse: (response: PairingResponse) => void) => {
   // Only this extension's own toolbar popup controls the AI Studio side; web pages cannot reach it.
   if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('popup.html') && message?.type === 'studio') {
-    void ready.then(() => studio.control(message as {op?: string; prompt?: string})).then(sendResponse as (response: unknown) => void, () => (sendResponse as (response: unknown) => void)({ error: 'failed' }));
+    void studioReady.then(() => studio.control(message as {op?: string; prompt?: string})).then(sendResponse as (response: unknown) => void, () => (sendResponse as (response: unknown) => void)({ error: 'failed' }));
     return true;
   }
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('options.html') || message?.type !== 'pairing') return;
@@ -37,10 +38,10 @@ chrome.runtime.onMessage.addListener((message: PairingMessage, sender: Sender, s
   return true;
 });
 void ready.then(poll).catch(() => {});
-void ready.then(studio.loop).catch(() => {});
+void studioReady.then(studio.loop).catch(() => {});
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === alarmName) void ready.then(poll).catch(() => {});
-  if (alarm.name === studioAlarm) void ready.then(studio.loop).catch(() => {});
+  if (alarm.name === studioAlarm) void studioReady.then(studio.loop).catch(() => {});
 });
 chrome.runtime.onInstalled.addListener(() => { void ready.then(poll).catch(() => {}); });
 chrome.runtime.onStartup.addListener(() => {

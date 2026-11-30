@@ -224,7 +224,8 @@ export function serveWatch(watch: StudioWatch, token: string, port: number, pair
     const viaPairing = !own && extension && !!paired && /^Bearer [A-Za-z0-9_-]{43}$/.test(header) && paired(header.slice(7), origin as string);
     if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(host) || !(own || viaPairing)) return send(401, { error: 'unauthorized' });
     const url = new URL(request.url ?? '/', `http://${host}`);
-    if (request.method === 'GET' && url.pathname === '/studio/next') return send(200, watch.next());
+    // The extension asks with a POST, so Chrome always sends its Origin; a GET still works with the token.
+    if (url.pathname === '/studio/next' && (request.method === 'GET' || request.method === 'POST')) return send(200, watch.next());
     if (request.method !== 'POST' || !['/studio/claim', '/studio/verify', '/studio/authorize', '/studio/report'].includes(url.pathname)) return send(404, { error: 'not_found' });
     void (async () => {
       try {

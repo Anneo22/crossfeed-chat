@@ -92,6 +92,11 @@ export class Pairing {
     const secret_hash = hash(secret);
     return [...this.approved.values()].find(entry => entry.origin === origin && equal(entry.secret_hash, secret_hash))?.id;
   }
+  /** For `studio watch`: an approved extension proves its pairing with the SHA-256 of its secret, which this server never accepts as the secret. */
+  authenticateProof(proof: unknown, origin: unknown) {
+    if (!originOK(origin) || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) return false;
+    return [...this.approved.values()].some(entry => entry.origin === origin && equal(entry.secret_hash, proof));
+  }
   authenticate(secret: unknown, origin: unknown) {
     return this.identify(secret, origin) !== undefined;
   }

@@ -14,7 +14,7 @@ export interface StudioArea {
 export interface StudioBrowser {
   storage: { local: StudioArea; session: StudioArea };
   tabs: { query(filter: { url: string }): Promise<StudioTab[]>; get(id: number): Promise<StudioTab> };
-  scripting: { executeScript(options: { target: { tabId: number }; func: (...args: any[]) => unknown; args: unknown[] }): Promise<{ result?: unknown }[]> };
+  scripting: { executeScript(options: { target: { tabId: number; documentIds?: string[] }; func: (...args: any[]) => unknown; args: unknown[] }): Promise<{ result?: unknown; documentId?: string }[]> };
 }
 type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; cache: 'no-store'; credentials: 'omit'; redirect: 'error'; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 interface Offer { id: string; prompt: string; sha256: string }
@@ -27,10 +27,10 @@ export const promptOf = (url: string | undefined) => { const match = PROMPT.exec
 
 /**
  * Runs inside the AI Studio tab. It must stay self-contained: Chrome serializes it.
- * `inspect` only reads; `write` fills an empty composer; `press` checks everything once more and clicks Run in the same step;
- * `clear` removes the message it wrote, and nothing else.
+ * `inspect` only reads; `write` fills an empty composer and marks it; `press` checks everything once more, including the mark,
+ * and clicks Run in the same step; `clear` removes the message from the composer it marked, and nothing else.
  */
-export function studioPage(action: 'inspect' | 'write' | 'press' | 'clear', expected: string | null, message: string): unknown {
+export function studioPage(action: 'inspect' | 'write' | 'press' | 'clear', expected: string | null, message: string, mark = ''): unknown {
   const label = (element: Element) => String(element.getAttribute('aria-label') || element.textContent || '').replace(/\s+/g, ' ').trim();
   const only = <T>(list: T[]): T | 'none' | 'many' => { const unique = [...new Set(list)]; return unique.length === 1 ? unique[0] : unique.length ? 'many' : 'none'; };
   const composer = only<HTMLTextAreaElement>([
@@ -49,11 +49,8 @@ export function studioPage(action: 'inspect' | 'write' | 'press' | 'clear', expe
     run: typeof run === 'object' ? (run.disabled ? 'disabled' : 'ready') : run };
   if (action === 'inspect') return page;
   if (typeof composer !== 'object' || prompt !== expected || busy || attachments) return { ok: false, page };
+  const owned = composer.getAttribute('data-crossfeed') === mark && mark !== '';
   const fill = (text: string) => {
-    composer.focus();
-    if (document.activeElement !== composer) return false;
-    composer.select();
-    if (composer.selectionStart !== 0 || composer.selectionEnd !== composer.value.length) return false;
     const typed = text === '' ? document.execCommand('delete') : document.execCommand('insertText', false, text);
     if (!typed || composer.value !== text) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, text);
@@ -61,10 +58,26 @@ export function studioPage(action: 'inspect' | 'write' | 'press' | 'clear', expe
     }
     return composer.value === text;
   };
-  if (action === 'write') return { ok: composer.value === '' && fill(message), page };
-  if (action === 'clear') return { ok: composer.value === message && fill(''), page };
-  // press: one composer holding exactly the message, nothing generating, one enabled Run, in this very step.
-  if (composer.value !== message || typeof run !== 'object' || run.disabled) return { ok: false, page };
+  const focused = () => {
+    composer.focus();
+    if (document.activeElement !== composer) return false;
+    composer.select();
+    return composer.selectionStart === 0 && composer.selectionEnd === composer.value.length;
+  };
+  // `wrote` is true only when this call put text into the composer; nothing else is ever cleared.
+  if (action === 'write') {
+    if (composer.value !== '' || !mark || !focused()) return { ok: false, wrote: false, page };
+    composer.setAttribute('data-crossfeed', mark);
+    return { ok: fill(message), wrote: true, page };
+  }
+  if (action === 'clear') {
+    if (!owned || composer.value !== message || !focused()) return { ok: false, page };
+    const cleared = fill('');
+    composer.removeAttribute('data-crossfeed');
+    return { ok: cleared, page };
+  }
+  // press: the marked composer holding exactly the message, nothing generating, one enabled Run, in this very step.
+  if (!owned || composer.value !== message || typeof run !== 'object' || run.disabled) return { ok: false, page };
   run.click();
   return { ok: true, page };
 }
@@ -74,10 +87,12 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   const local = async () => {
     const stored = await browser.storage.local.get(['studioURL', 'studioToken', 'studioAllowed', 'key']);
     return { url: typeof stored.studioURL === 'string' && /^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(stored.studioURL) ? stored.studioURL : STUDIO_URL,
-      // The watcher accepts its own token, or this extension's pairing with the local Crossfeed server.
-      secret: typeof stored.studioToken === 'string' && stored.studioToken ? stored.studioToken : typeof stored.key === 'string' ? stored.key : '',
+      // The watcher's own token, or proof of this extension's pairing with the local Crossfeed server: the pairing secret's
+      // SHA-256, which the server keeps on disk and never accepts in place of the secret. The secret itself never leaves for the watcher.
+      secret: typeof stored.studioToken === 'string' && stored.studioToken ? stored.studioToken : typeof stored.key === 'string' && stored.key ? await pairingProof(stored.key) : '',
       allowed: Array.isArray(stored.studioAllowed) ? stored.studioAllowed.filter((id): id is string => typeof id === 'string') : [] };
   };
+  const pairingProof = async (key: string) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const allowed = async (prompt: string) => (await local()).allowed.includes(prompt);
   async function watcher(route: string, body?: Record<string, unknown>) {
     const { url, secret } = await local();
@@ -88,24 +103,29 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       return { ok: response.ok, status: response.status, body: await response.json().catch(() => null) as any };
     } catch { return { ok: false, status: 0, body: { error: 'unreachable' } as any }; }
   }
-  const page = async (tab: number, action: 'inspect' | 'write' | 'press' | 'clear', expected: string | null, message = '') =>
-    (await browser.scripting.executeScript({ target: { tabId: tab }, func: studioPage, args: [action, expected, message] }))[0]?.result as any;
+  // Every call after the first is pinned to the document first inspected: a reload or navigation makes it fail, never act elsewhere.
+  const page = async (tab: number, documentId: string | null, action: 'inspect' | 'write' | 'press' | 'clear', expected: string | null, message = '', mark = '') => {
+    const [injection] = await browser.scripting.executeScript({ target: { tabId: tab, ...(documentId ? { documentIds: [documentId] } : {}) }, func: studioPage, args: [action, expected, message, mark] });
+    if (documentId && injection?.documentId !== documentId) throw Error('document_changed');
+    return Object.assign({}, injection?.result as any, { documentId: injection?.documentId });
+  };
   const report = async (id: string, outcome: 'submitted' | 'failed', detail?: string) => {
     await browser.storage.session.remove('studioInflight');
     await watcher('/studio/report', { id, outcome, detail });
   };
   const until = async (test: () => Promise<boolean>, ms: number) => { for (let waited = 0; ; waited += 250) { if (await test()) return true; if (waited >= ms) return false; await pause(250); } };
 
-  async function submit(offer: Offer, tab: number): Promise<string> {
+  async function submit(offer: Offer, tab: number, documentId: string): Promise<string> {
     const claim = await watcher('/studio/claim', { id: offer.id });
     if (!claim.ok || typeof claim.body?.message !== 'string' || claim.body.sha256 !== offer.sha256 || await sha256(claim.body.message) !== offer.sha256) return 'claim_refused';
     const message: string = claim.body.message;
+    const mark = [...crypto.getRandomValues(new Uint8Array(12))].map(byte => byte.toString(16).padStart(2, '0')).join('');
     const inflight: Inflight = { id: offer.id, tab, prompt: offer.prompt, sha256: offer.sha256, phase: 'claimed', at: Date.now() };
     await browser.storage.session.set({ studioInflight: inflight });
     let wrote = false;
     const fail = async (detail: string) => {
-      // Take back only what Crossfeed wrote and nobody changed; then the watcher pauses.
-      if (wrote) await page(tab, 'clear', offer.prompt, message).catch(() => null);
+      // Take back only what this pass wrote, in the composer it marked, if nobody changed it; then the watcher pauses.
+      if (wrote) await page(tab, documentId, 'clear', offer.prompt, message, mark).catch(() => null);
       await report(offer.id, 'failed', detail);
       return 'failed';
     };
@@ -115,25 +135,20 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       const verified = await watcher('/studio/verify', { id: offer.id });
       if (!verified.ok) return fail('the watcher did not clear the message for writing');
       if (!(await allowed(offer.prompt))) return fail('the chat was revoked while Crossfeed took the message');
-      const written = await page(tab, 'write', offer.prompt, message);
-      if (!written?.ok) {
-        // Something left in the composer after a failed write may be partly ours: it is cleared only if it is exactly the message.
-        const after: Page | null = await page(tab, 'inspect', null, message).catch(() => null);
-        wrote = !!after && !after.empty;
-        return fail(wrote ? 'the composer did not take the message exactly; check the chat' : 'the page changed before Crossfeed wrote the message, or the composer could not be focused');
-      }
-      wrote = true;
-      if (!(await until(async () => { const seen: Page = await page(tab, 'inspect', null, message); return seen.run === 'ready' && seen.same && !seen.busy; }, 5000))) return fail('the Run button is not available');
+      const written = await page(tab, documentId, 'write', offer.prompt, message, mark);
+      wrote = written.wrote === true;
+      if (!written.ok) return fail(wrote ? 'the composer did not take the message exactly; check the chat' : 'the page changed before Crossfeed wrote the message, or the composer could not be focused');
+      if (!(await until(async () => { const seen: Page = await page(tab, documentId, 'inspect', null, message); return seen.run === 'ready' && seen.same && !seen.busy; }, 5000))) return fail('the Run button is not available');
       // The one-shot permit, once Run is ready: the allowlist on both sides of the watcher, which reads Drive again.
       if (!(await allowed(offer.prompt))) return fail('the chat is no longer allowed');
       await browser.storage.session.set({ studioInflight: { ...inflight, phase: 'permitted' } });
       const permit = await watcher('/studio/authorize', { id: offer.id });
       if (!permit.ok) return fail('no permit to press Run');
       if (!(await allowed(offer.prompt))) return fail('the chat is no longer allowed');
-      const pressed = await page(tab, 'press', offer.prompt, message);
-      if (!pressed?.ok) return fail('the page changed right before Run');
+      const pressed = await page(tab, documentId, 'press', offer.prompt, message, mark);
+      if (!pressed.ok) return fail('the page changed right before Run');
       wrote = false;
-      const started = await until(async () => { const seen: Page = await page(tab, 'inspect', null, message); return seen.busy || seen.empty; }, 15000);
+      const started = await until(async () => { const seen: Page = await page(tab, documentId, 'inspect', null, message); return seen.busy || seen.empty; }, 15000);
       await report(offer.id, started ? 'submitted' : 'failed', started ? undefined : 'Run was pressed but nothing started; check the chat');
       return started ? 'submitted' : 'failed';
     } catch {
@@ -152,7 +167,10 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       // A message still held when a pass starts was left by an extension that stopped mid-flight.
       const { studioInflight } = await browser.storage.session.get(['studioInflight']) as { studioInflight?: Inflight };
       if (studioInflight) { await report(studioInflight.id, 'failed', 'the extension restarted while it held a message'); return 'failed'; }
-      const next = await watcher('/studio/next');
+      // Nothing is sent anywhere until you allow a chat.
+      if (!(await local()).allowed.length) return 'idle';
+      // A POST, so Chrome always sends this extension's Origin.
+      const next = await watcher('/studio/next', {});
       if (!next.ok) return next.status === 401 ? 'unauthorized' : 'unreachable';
       const offer: Offer | null = next.body?.continuation ?? null;
       if (!offer || typeof offer.id !== 'string' || typeof offer.prompt !== 'string' || typeof offer.sha256 !== 'string') return 'idle';
@@ -161,12 +179,12 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       // Two tabs of one chat: one may hold your typing, so neither is used.
       if (tabs.length !== 1) return tabs.length ? 'several_tabs' : 'no_tab';
       const tab = tabs[0].id!;
-      const seen: Page = await page(tab, 'inspect', null).catch(() => null);
-      if (!seen || seen.prompt !== offer.prompt) return 'no_tab';
+      const seen: (Page & { documentId?: string }) | null = await page(tab, null, 'inspect', null).catch(() => null);
+      if (!seen || seen.prompt !== offer.prompt || !seen.documentId) return 'no_tab';
       if (seen.busy) return 'busy';
       if (seen.composer !== 'one') return 'no_composer';
       if (!seen.empty || seen.attachments) return 'draft_present';
-      return await submit(offer, tab);
+      return await submit(offer, tab, seen.documentId);
     } finally { running = false; }
   }
 
@@ -179,15 +197,23 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     finally { looping = false; }
   }
 
-  /** The popup's requests: allow or stop a chat (at once, never waiting on a pass), the status, the optional token. */
-  async function control(message: { op?: string; prompt?: string; token?: string }) {
+  /** The popup's requests, one at a time: allow or stop a chat (at once, never waiting on a pass), the status, the watcher port, the optional token. */
+  let queue: Promise<unknown> = Promise.resolve();
+  function control(message: { op?: string; prompt?: string; token?: string; port?: string }) {
+    const run = queue.then(() => change(message), () => change(message));
+    queue = run.catch(() => {});
+    return run;
+  }
+  async function change(message: { op?: string; prompt?: string; token?: string; port?: string }) {
     const { allowed: list } = await local();
     const prompt = typeof message.prompt === 'string' && /^[A-Za-z0-9_-]{10,128}$/.test(message.prompt) ? message.prompt : null;
     if (message.op === 'allow' && prompt) { await browser.storage.local.set({ studioAllowed: [...new Set([...list, prompt])].slice(-50) }); void loop(); return { allowed: true }; }
     if (message.op === 'stop' && prompt) { await browser.storage.local.set({ studioAllowed: list.filter(id => id !== prompt) }); return { allowed: false }; }
     if (message.op === 'allowed' && prompt) return { allowed: list.includes(prompt) };
     if (message.op === 'token' && typeof message.token === 'string' && message.token.length <= 128) { await browser.storage.local.set({ studioToken: message.token.trim() }); void loop(); return { ok: true }; }
-    if (message.op === 'status') { const next = await watcher('/studio/next'); return { ok: next.ok, status: next.status, body: next.body }; }
+    if (message.op === 'port' && typeof message.port === 'string' && /^\d{2,5}$/.test(message.port) && Number(message.port) <= 65535) { await browser.storage.local.set({ studioURL: `http://127.0.0.1:${Number(message.port)}` }); void loop(); return { ok: true }; }
+    if (message.op === 'port') return { port: new URL((await local()).url).port };
+    if (message.op === 'status') { const next = await watcher('/studio/next', {}); return { ok: next.ok, status: next.status, body: next.body }; }
     return { error: 'unknown' };
   }
   return { tick, loop, control };

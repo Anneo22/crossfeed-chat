@@ -20,6 +20,8 @@ const ASSETS = ['manifest.json', 'background.js', 'pairing.js', 'wake-window.js'
   'prefill-model.js', 'wake-window.html', 'core.js', 'page.js', 'options.js',
   'options.html', 'studio.js', 'popup.js', 'popup.html', 'icons/icon-16.png', 'icons/icon-32.png', 'icons/icon-48.png',
   'icons/icon-128.png', 'icons/favicon.svg'] as const;
+/** Added with the AI Studio side; older managed copies have none of them. */
+const LATER: readonly string[] = ['studio.js', 'popup.js', 'popup.html'];
 const LOCKS = ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'profile.lock', '.parentlock', 'lock'];
 const SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '../extension');
 
@@ -121,7 +123,10 @@ export function verifyManaged(layout: Layout, requireUnlocked = true): void {
   catch { reject('Invalid ownership marker'); }
   if (JSON.stringify(marker) !== JSON.stringify(markerValue(layout))) reject('Ownership marker mismatch');
   if (requireUnlocked) checkLocks(layout);
-  const top = ASSETS.filter(name => !name.includes('/'));
+  // A copy made before the AI Studio files existed is still a valid managed copy of that version.
+  const present = new Set(readdirSync(layout.extension));
+  const legacy = LATER.every(name => !present.has(name));
+  const top = ASSETS.filter(name => !name.includes('/') && !(legacy && LATER.includes(name)));
   const icons = ASSETS.filter(name => name.startsWith('icons/')).map(name => name.slice(6));
   noSymlinks(join(layout.extension, 'icons'));
   verifyPermissions(join(layout.extension, 'icons'), 0o700, 'directory');
@@ -129,7 +134,7 @@ export function verifyManaged(layout: Layout, requireUnlocked = true): void {
       JSON.stringify(readdirSync(join(layout.extension, 'icons')).sort()) !== JSON.stringify(icons.sort()))
     reject('Managed extension contains unexpected assets');
   let total = 0;
-  for (const name of ASSETS) {
+  for (const name of ASSETS.filter(name => !(legacy && LATER.includes(name)))) {
     const p = join(layout.extension, name);
     const st = pathStat(p);
     if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_FILE || (total += st.size) > MAX_TOTAL)

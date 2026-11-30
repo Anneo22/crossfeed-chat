@@ -636,3 +636,12 @@ test('setup spawn error without PID safely releases own manager lease', t => {
   assert.deepEqual(statuses, [1]);
   assert.ok(!existsSync(join(f.layout.root, '.automation-manager.json')));
 });
+
+test('a managed copy from before the AI Studio files still verifies; a partial one does not', t => {
+  const f = fixture(t);
+  prepareManaged(f.layout, f.source);
+  for (const name of ['studio.js', 'popup.js', 'popup.html']) rmSync(join(f.layout.extension, name));
+  verifyManaged(f.layout);
+  writeFileSync(join(f.layout.extension, 'studio.js'), 'half an update', { mode: 0o600 });
+  assert.throws(() => verifyManaged(f.layout), /unexpected assets|Missing/);
+});

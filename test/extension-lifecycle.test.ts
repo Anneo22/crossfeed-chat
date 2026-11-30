@@ -74,3 +74,22 @@ test('only the toolbar popup reaches the AI Studio side, and pages cannot', asyn
     assert.equal(listeners.message({ type: 'studio', op: 'stop', prompt }, sender, () => assert.fail('answered a stranger')), undefined);
   assert.deepEqual(local.studioAllowed, [prompt]);
 });
+
+test('a failed AI Studio alarm leaves the ChatGPT side polling', async t => {
+  const old = {chrome:globals.chrome,fetch:globals.fetch}; t.after(() => Object.assign(globalThis, old));
+  const listeners: Record<string, any> = {}; let polls = 0;
+  globals.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ ticket: null, archive: null }) });
+  const apiURL = 'http://127.0.0.1:4319';
+  const state = { apiURL, key: 'e'.repeat(43), pairingVersion: 1, pairing: { apiURL, id: 'a'.repeat(32), code: 'ABCD-0123', state: 'approved', checked_at: Date.now() } };
+  globals.chrome = {
+    storage: { local: { setAccessLevel: async () => {}, get: async () => { polls++; return state; } } },
+    alarms: { create: async (name: string) => { if (name === 'crossfeed-studio-watch') throw Error('refused'); }, onAlarm: { addListener: (f: any) => { listeners.alarm = f; } } },
+    runtime: { id: 'c'.repeat(32), getURL: (p: string) => `chrome-extension://${'c'.repeat(32)}/${p}`, onMessage: { addListener() {} }, onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
+  };
+  await import('../extension/background.ts' + '?alarm');
+  await settle(); await settle();
+  const before = polls;
+  assert(before >= 1);
+  listeners.alarm({ name: 'crossfeed-fresh-chat-wake' }); await settle(); await settle();
+  assert(polls > before);
+});

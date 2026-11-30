@@ -9,6 +9,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 const require = createRequire(process.env.PLAYWRIGHT_CORE_DIR || import.meta.url);
 const { chromium } = require('playwright-core');
 
@@ -75,7 +76,17 @@ try {
   });
   let [worker] = browser.serviceWorkers();
   worker ??= await browser.waitForEvent('serviceworker');
-  await worker.evaluate(([url, token]) => chrome.storage.local.set({ studioURL: url, studioToken: token }), [`http://127.0.0.1:${PORT}`, token]);
+  // Sign in the way a ChatGPT-paired extension does, with no token: approve this extension's pairing in the state folder
+  // the watcher shares with the local server, as `crossfeed-chat extension approve` would. Set E2E_TOKEN=1 to use the token instead.
+  if (process.env.E2E_TOKEN) await worker.evaluate(([url, token]) => chrome.storage.local.set({ studioURL: url, studioToken: token }), [`http://127.0.0.1:${PORT}`, token]);
+  else {
+    let key;
+    for (let tries = 0; !key && tries < 50; tries++) { key = await worker.evaluate(async () => (await chrome.storage.local.get(['key'])).key); if (!key) await new Promise(resolve => setTimeout(resolve, 100)); }
+    const origin = `chrome-extension://${new URL(worker.url()).host}`;
+    const secret_hash = createHash('sha256').update(key).digest('base64url');
+    fs.writeFileSync(path.join(state, 'extension-pairings.json'), JSON.stringify({ approved: [{ id: 'e2e'.padEnd(32, 'x'), code: 'ABCD-0123', origin, state: 'approved', created_at: 1, approved_at: 2, secret_hash }] }), { mode: 0o600 });
+    await worker.evaluate(url => chrome.storage.local.set({ studioURL: url }), `http://127.0.0.1:${PORT}`);
+  }
   const page = await browser.newPage();
   await page.goto(`https://aistudio.google.com/u/6/prompts/${ID}`);
   // Allow the chat the way the toolbar popup does.

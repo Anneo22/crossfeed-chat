@@ -125,9 +125,10 @@ async function watchMain(flags: WatchFlags, directory: string, runner: Runner, i
   const sleep = io.sleep ?? (ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); io.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); }));
   watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns,
     log: event => io.log(JSON.stringify(event)) });
-  // A Crossfeed Chat extension paired with the local server in the same state folder needs no token; pairings are re-read on each request, so a revoke applies at once.
+  // A Crossfeed Chat extension paired with the local server in the same state folder needs no token: it sends the SHA-256 of its pairing
+  // secret, never the secret. Pairings are re-read on each request, so a revoke applies at once.
   const pairings = path.dirname(directory);
-  server = await serveWatch(watch, extensionToken(directory), port, (secret, origin) => { try { return new Pairing(pairings).authenticate(secret, origin); } catch { return false; } });
+  server = await serveWatch(watch, extensionToken(directory), port, (secret, origin) => { try { return new Pairing(pairings).authenticateProof(secret, origin); } catch { return false; } });
   io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'Open the chat in AI Studio and allow it from the Crossfeed Chat toolbar icon; it continues the chat after each staged step.' }));
   let result: string = 'waiting', failures = 0;
     while (!io.signal?.aborted) {

@@ -390,8 +390,9 @@ function page(options: { composer?: string; generating?: boolean; attachment?: b
   const state = { generating: !!options.generating, attachment: !!options.attachment, focusStolen: false, extraRun: false, extraComposer: false, closed: false };
   const doc: any = { activeElement: null as any };
   const box = { querySelector: () => state.attachment ? {} : null };
-  const composer: any = { value: options.composer ?? '', selectionStart: 0, selectionEnd: 0, closest: () => box, dispatchEvent: () => true,
-    getAttribute: (name: string) => name === 'aria-label' ? 'Enter a prompt' : null,
+  const attributes: Record<string, string> = { 'aria-label': 'Enter a prompt' };
+  const composer: any = { value: options.composer ?? '', selectionStart: 0, selectionEnd: 0, closest: () => box, dispatchEvent: () => true, attributes,
+    getAttribute: (name: string) => attributes[name] ?? null, setAttribute: (name: string, value: string) => { attributes[name] = value; }, removeAttribute: (name: string) => { delete attributes[name]; },
     focus() { if (!state.focusStolen) doc.activeElement = composer; }, select() { composer.selectionStart = 0; composer.selectionEnd = composer.value.length; } };
   const run = { get disabled() { return false; }, get textContent() { return state.generating ? 'progress_activity Stop' : 'Run keyboard_return'; },
     getAttribute: (name: string) => name === 'aria-label' && !state.generating ? 'Run' : null, click() { clicks.push('run'); state.generating = true; composer.value = ''; } };
@@ -405,7 +406,7 @@ function page(options: { composer?: string; generating?: boolean; attachment?: b
     composer.value = command === 'delete' ? '' : text; return true;
   };
   const url = `https://aistudio.google.com/u/6/prompts/${options.prompt ?? ID}`;
-  return { doc, composer, clicks, state, url };
+  return { doc, composer, clicks, state, url, documentId: 'doc-' + Math.random().toString(36).slice(2) };
 }
 async function extension(t: import('node:test').TestContext, options: { hold?: (route: string) => Promise<void> | void } = {}) {
   const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
@@ -427,13 +428,15 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
       const view = tabs.get(target.tabId);
       calls.push(args[0]);
       if (!view || view.state.closed) throw new Error('No tab with id');
+      if (target.documentIds && !target.documentIds.includes(view.documentId)) throw new Error('No document with id');
       const saved = { document: (globalThis as any).document, location: (globalThis as any).location };
       Object.assign(globalThis, { document: view.doc, location: new URL(view.url) });
-      try { return [{ result: func(...args) }]; } finally { Object.assign(globalThis, saved); }
+      try { return [{ result: func(...args), documentId: view.documentId }]; } finally { Object.assign(globalThis, saved); }
     } },
   };
   const fetcher = async (url: string, init: any) => { await options.hold?.(new URL(url).pathname); return fetch(url, init) as any; };
-  const studio = makeStudio(browser as any, fetcher, async () => {});
+  // The loop's 3-second rest never ends here, so a loop started by `allow` makes one pass and stops.
+  const studio = makeStudio(browser as any, fetcher, ms => ms === 3000 ? new Promise(() => {}) : Promise.resolve());
   const staged = async () => {
     f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
     await watch.tick();
@@ -473,7 +476,8 @@ test('the extension leaves a chat alone: two tabs, a draft, an attachment, gener
   assert.equal(await x.studio.tick(), 'no_tab');
   x.tabs.set(1, page());
   await x.studio.control({ op: 'stop', prompt: ID });
-  assert.equal(await x.studio.tick(), 'not_allowed');
+  // Nothing is allowed any more: the extension does not even ask the watcher.
+  assert.equal(await x.studio.tick(), 'idle');
   assert.equal(x.watch.current!.state, 'ready'); assert.equal(x.watch.paused, null);
 });
 
@@ -529,4 +533,59 @@ test('the watcher accepts a paired Crossfeed Chat extension without a token, and
   assert.equal((await call({ Authorization: `Bearer ${secret}` })).status, 401);
   assert.equal((await call({ Authorization: `Bearer ${extensionToken(f.directory)}`, Origin: 'https://aistudio.google.com' })).status, 403);
   assert.equal((await call({ Authorization: `Bearer ${extensionToken(f.directory)}` })).status, 200);
+});
+
+test('review of the merge: a paste during the check is never erased, a reload keeps no permit, allow and stop never lose each other', async t => {
+  // The person pastes the very message while the watcher checks: the write refuses, and their paste stays.
+  let x!: Awaited<ReturnType<typeof extension>>; let view!: ReturnType<typeof page>; let message = '';
+  x = await extension(t, { hold: at => { if (at === '/studio/verify') view.composer.value = message; } });
+  message = await x.staged(); view = page(); x.tabs.set(1, view);
+  assert.equal(await x.studio.tick(), 'failed');
+  assert.equal(view.composer.value, message); assert.deepEqual(view.clicks, []);
+  assert.match(x.watch.paused!, /page changed before Crossfeed wrote/);
+
+  // The tab reloads after the write and AI Studio restores the text: the new document gets no click.
+  let y!: Awaited<ReturnType<typeof extension>>; let first!: ReturnType<typeof page>;
+  y = await extension(t, { hold: at => { if (at === '/studio/authorize') { const restored = page({ composer: first.composer.value }); y.tabs.set(1, restored); } } });
+  await y.staged(); first = page(); y.tabs.set(1, first);
+  assert.equal(await y.studio.tick(), 'failed');
+  assert.deepEqual(first.clicks, []); assert.deepEqual(y.tabs.get(1)!.clicks, []);
+  assert.match(y.watch.paused!, /closed or reloaded/);
+
+  // Stop on one chat and allow on another at the same moment: both take effect.
+  const z = await extension(t);
+  await Promise.all([z.studio.control({ op: 'stop', prompt: ID }), z.studio.control({ op: 'allow', prompt: 'other_chat_1234' })]);
+  assert.deepEqual(z.local.studioAllowed, ['other_chat_1234']);
+});
+
+test('review of the merge: nothing is sent before a chat is allowed, the pairing secret never leaves, and the port is settable', async t => {
+  const seen: { url: string; auth: string }[] = [];
+  const area = (store: Record<string, any>) => ({ get: async (keys: string[]) => Object.fromEntries(keys.filter(key => key in store).map(key => [key, store[key]])), set: async (values: any) => { Object.assign(store, values); }, remove: async (key: string) => { delete store[key]; } });
+  const local: Record<string, any> = { key: 'k'.repeat(43) };
+  const browser = { storage: { local: area(local), session: area({}) }, tabs: { query: async () => [], get: async () => ({}) }, scripting: { executeScript: async () => assert.fail('no page access') } };
+  const studio = makeStudio(browser as any, async (url: string, init: any) => { seen.push({ url, auth: init.headers.Authorization }); return { ok: true, status: 200, json: async () => ({ continuation: null }) }; }, ms => ms === 3000 ? new Promise(() => {}) : Promise.resolve());
+  assert.equal(await studio.tick(), 'idle'); assert.deepEqual(seen, []);
+  await studio.control({ op: 'port', port: '4400' });
+  assert.equal(local.studioURL, 'http://127.0.0.1:4400');
+  assert.deepEqual(await studio.control({ op: 'port', port: 'evil.example' }), { port: '4400' });
+  await studio.control({ op: 'allow', prompt: ID });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await studio.tick(), 'idle');
+  assert.equal(seen.at(-1)!.url, 'http://127.0.0.1:4400/studio/next');
+  const proof = createHash('sha256').update('k'.repeat(43)).digest('base64url');
+  assert.equal(seen.at(-1)!.auth, `Bearer ${proof}`);
+  assert.equal(seen.some(call => call.auth.includes('k'.repeat(43))), false);
+
+  // The watcher takes that proof from the extension's own origin, never the secret itself, and answers a POST.
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  const { Pairing } = await import('../src/pairing.ts');
+  const origin = `chrome-extension://${'a'.repeat(32)}`;
+  fs.writeFileSync(path.join(path.dirname(f.directory), 'extension-pairings.json'), JSON.stringify({ approved: [{ id: 'p'.repeat(32), code: 'ABCD-0123', origin, state: 'approved', created_at: 1, approved_at: 2, secret_hash: proof }] }), { mode: 0o600 });
+  const port = 44000 + Math.floor(Math.random() * 900);
+  const server = await serveWatch(watch, extensionToken(f.directory), port, (key, from) => new Pairing(path.dirname(f.directory)).authenticateProof(key, from));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const call = (auth: string, from?: string) => fetch(`http://127.0.0.1:${port}/studio/next`, { method: 'POST', body: '{}', headers: { Authorization: `Bearer ${auth}`, ...(from ? { Origin: from } : {}) } });
+  assert.equal((await call(proof, origin)).status, 200);
+  assert.equal((await call('k'.repeat(43), origin)).status, 401);
+  assert.equal((await call(proof)).status, 401);
 });

@@ -314,7 +314,7 @@ Gemini can list, read windows of, search, and see `git status`/`diff` of one rep
    node src/cli.ts studio watch --root /path/to/repo --drive <file-id> --out answer.md
    ```
 
-   An extension already paired with the local Crossfeed Chat server (the ChatGPT setup) is recognised without a token, as long as the watcher uses the same state folder. Otherwise paste the output of `node src/cli.ts studio token` under **Watcher token** in the extension's toolbar popup.
+   An extension already paired with the local Crossfeed Chat server (the ChatGPT setup) is recognised without a token, as long as the watcher uses the same state folder. It proves the pairing with a fingerprint of its secret, never the secret itself, and only once you have allowed a chat. Otherwise paste the output of `node src/cli.ts studio token` under **Watcher port and token** in the extension's toolbar popup, where a non-default `--port` goes too.
 3. Open the chat in AI Studio, click the Crossfeed Chat toolbar icon and choose **Allow Crossfeed to continue this chat**. Only chats you allow there are ever touched, and **Stop** takes effect at once.
 
 The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), answers only the extension (its token, or its pairing with the local server sent from its own extension origin), refuses requests from web pages, and checks the Host header.
