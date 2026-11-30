@@ -17,7 +17,9 @@ const number = document.querySelector('#number') as HTMLInputElement;
 number.value = (await studio({ op: 'port' })).port ?? '';
 (document.querySelector('#port') as HTMLFormElement).addEventListener('submit', async event => {
   event.preventDefault();
-  await studio({ op: 'port', port: number.value.trim() });
+  const saved = await studio({ op: 'port', port: number.value.trim() });
+  if (!saved?.ok) number.setCustomValidity(saved?.error ?? 'Not saved'); else number.setCustomValidity('');
+  number.reportValidity();
 });
 (document.querySelector('#token') as HTMLFormElement).addEventListener('submit', async event => {
   event.preventDefault();
@@ -27,5 +29,6 @@ number.value = (await studio({ op: 'port' })).port ?? '';
 const next = await studio({ op: 'status' });
 const body = next?.body;
 watcher.textContent = next?.ok ? `Watcher: ${body.state}${body.paused ? ` (${body.paused})` : ''}${prompt && body.prompt && body.prompt !== prompt ? '; it watches another chat' : ''}`
+  : next?.body?.error === 'nothing_allowed' ? 'Allow a chat to connect to the watcher.'
   : next?.status === 401 ? 'The watcher does not recognise this extension: pair it with the local server, or paste the watcher token below.'
   : 'No watcher running. Start crossfeed-chat studio watch for this chat.';

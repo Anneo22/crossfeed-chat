@@ -124,8 +124,12 @@ export function verifyManaged(layout: Layout, requireUnlocked = true): void {
   if (JSON.stringify(marker) !== JSON.stringify(markerValue(layout))) reject('Ownership marker mismatch');
   if (requireUnlocked) checkLocks(layout);
   // A copy made before the AI Studio files existed is still a valid managed copy of that version.
+  // Recognised by its manifest too, so a newer copy that lost these files is not mistaken for an older one.
   const present = new Set(readdirSync(layout.extension));
-  const legacy = LATER.every(name => !present.has(name));
+  let manifest: { host_permissions?: unknown; action?: unknown } | null = null;
+  try { manifest = JSON.parse(readFileSync(join(layout.extension, 'manifest.json'), 'utf8')); } catch { /* not an older manifest: all files are required */ }
+  const legacy = LATER.every(name => !present.has(name)) && !!manifest && typeof manifest === 'object' && manifest.action === undefined
+    && Array.isArray(manifest.host_permissions) && !manifest.host_permissions.includes('https://aistudio.google.com/*');
   const top = ASSETS.filter(name => !name.includes('/') && !(legacy && LATER.includes(name)));
   const icons = ASSETS.filter(name => name.startsWith('icons/')).map(name => name.slice(6));
   noSymlinks(join(layout.extension, 'icons'));

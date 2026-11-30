@@ -18,7 +18,7 @@ export interface StudioBrowser {
 }
 type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; cache: 'no-store'; credentials: 'omit'; redirect: 'error'; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 interface Offer { id: string; prompt: string; sha256: string }
-interface Inflight { id: string; tab: number; prompt: string; sha256: string; phase: 'claimed' | 'permitted'; at: number }
+interface Inflight { id: string; tab: number; prompt: string; sha256: string; phase: 'claimed' | 'permitted'; at: number; url?: string }
 interface Page { prompt: string | null; composer: 'none' | 'many' | 'one'; empty: boolean; same: boolean; attachments: boolean; busy: boolean; run: 'none' | 'many' | 'ready' | 'disabled' }
 
 export const STUDIO_URL = 'http://127.0.0.1:4329';
@@ -94,8 +94,10 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   };
   const pairingProof = async (key: string) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const allowed = async (prompt: string) => (await local()).allowed.includes(prompt);
-  async function watcher(route: string, body?: Record<string, unknown>) {
-    const { url, secret } = await local();
+  // `at` pins a message's calls to the watcher that handed it out, even if the port setting changes meanwhile.
+  async function watcher(route: string, body?: Record<string, unknown>, at?: string) {
+    const { url: current, secret } = await local();
+    const url = at ?? current;
     if (!secret) return { ok: false, status: 0, body: { error: 'no_credential' } as any };
     try {
       const response = await fetcher(url + route, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${secret}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
@@ -109,30 +111,30 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     if (documentId && injection?.documentId !== documentId) throw Error('document_changed');
     return Object.assign({}, injection?.result as any, { documentId: injection?.documentId });
   };
-  const report = async (id: string, outcome: 'submitted' | 'failed', detail?: string) => {
+  const report = async (id: string, outcome: 'submitted' | 'failed', detail: string | undefined, at: string | undefined) => {
     await browser.storage.session.remove('studioInflight');
-    await watcher('/studio/report', { id, outcome, detail });
+    await watcher('/studio/report', { id, outcome, detail }, at);
   };
   const until = async (test: () => Promise<boolean>, ms: number) => { for (let waited = 0; ; waited += 250) { if (await test()) return true; if (waited >= ms) return false; await pause(250); } };
 
-  async function submit(offer: Offer, tab: number, documentId: string): Promise<string> {
-    const claim = await watcher('/studio/claim', { id: offer.id });
+  async function submit(offer: Offer, tab: number, documentId: string, at: string): Promise<string> {
+    const claim = await watcher('/studio/claim', { id: offer.id }, at);
     if (!claim.ok || typeof claim.body?.message !== 'string' || claim.body.sha256 !== offer.sha256 || await sha256(claim.body.message) !== offer.sha256) return 'claim_refused';
     const message: string = claim.body.message;
     const mark = [...crypto.getRandomValues(new Uint8Array(12))].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    const inflight: Inflight = { id: offer.id, tab, prompt: offer.prompt, sha256: offer.sha256, phase: 'claimed', at: Date.now() };
+    const inflight: Inflight = { id: offer.id, tab, prompt: offer.prompt, sha256: offer.sha256, phase: 'claimed', at: Date.now(), url: at };
     await browser.storage.session.set({ studioInflight: inflight });
     let wrote = false;
     const fail = async (detail: string) => {
       // Take back only what this pass wrote, in the composer it marked, if nobody changed it; then the watcher pauses.
       if (wrote) await page(tab, documentId, 'clear', offer.prompt, message, mark).catch(() => null);
-      await report(offer.id, 'failed', detail);
+      await report(offer.id, 'failed', detail, at);
       return 'failed';
     };
     try {
       if (!(await allowed(offer.prompt))) return fail('the chat was revoked while Crossfeed took the message');
       // Checked before anything is written, so a refusal leaves the page exactly as it was.
-      const verified = await watcher('/studio/verify', { id: offer.id });
+      const verified = await watcher('/studio/verify', { id: offer.id }, at);
       if (!verified.ok) return fail('the watcher did not clear the message for writing');
       if (!(await allowed(offer.prompt))) return fail('the chat was revoked while Crossfeed took the message');
       const written = await page(tab, documentId, 'write', offer.prompt, message, mark);
@@ -142,18 +144,18 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       // The one-shot permit, once Run is ready: the allowlist on both sides of the watcher, which reads Drive again.
       if (!(await allowed(offer.prompt))) return fail('the chat is no longer allowed');
       await browser.storage.session.set({ studioInflight: { ...inflight, phase: 'permitted' } });
-      const permit = await watcher('/studio/authorize', { id: offer.id });
+      const permit = await watcher('/studio/authorize', { id: offer.id }, at);
       if (!permit.ok) return fail('no permit to press Run');
       if (!(await allowed(offer.prompt))) return fail('the chat is no longer allowed');
       const pressed = await page(tab, documentId, 'press', offer.prompt, message, mark);
       if (!pressed.ok) return fail('the page changed right before Run');
       wrote = false;
       const started = await until(async () => { const seen: Page = await page(tab, documentId, 'inspect', null, message); return seen.busy || seen.empty; }, 15000);
-      await report(offer.id, started ? 'submitted' : 'failed', started ? undefined : 'Run was pressed but nothing started; check the chat');
+      await report(offer.id, started ? 'submitted' : 'failed', started ? undefined : 'Run was pressed but nothing started; check the chat', at);
       return started ? 'submitted' : 'failed';
     } catch {
       // A tab that closed or reloaded mid-flight: the outcome is unknown, so it is reported, never retried.
-      await report(offer.id, 'failed', 'the AI Studio tab closed or reloaded while it held the message');
+      await report(offer.id, 'failed', 'the AI Studio tab closed or reloaded while it held the message', at);
       return 'failed';
     }
   }
@@ -166,11 +168,12 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     try {
       // A message still held when a pass starts was left by an extension that stopped mid-flight.
       const { studioInflight } = await browser.storage.session.get(['studioInflight']) as { studioInflight?: Inflight };
-      if (studioInflight) { await report(studioInflight.id, 'failed', 'the extension restarted while it held a message'); return 'failed'; }
+      if (studioInflight) { await report(studioInflight.id, 'failed', 'the extension restarted while it held a message', studioInflight.url); return 'failed'; }
       // Nothing is sent anywhere until you allow a chat.
       if (!(await local()).allowed.length) return 'idle';
-      // A POST, so Chrome always sends this extension's Origin.
-      const next = await watcher('/studio/next', {});
+      // A POST, so Chrome always sends this extension's Origin. The address is fixed for everything this pass does.
+      const at = (await local()).url;
+      const next = await watcher('/studio/next', {}, at);
       if (!next.ok) return next.status === 401 ? 'unauthorized' : 'unreachable';
       const offer: Offer | null = next.body?.continuation ?? null;
       if (!offer || typeof offer.id !== 'string' || typeof offer.prompt !== 'string' || typeof offer.sha256 !== 'string') return 'idle';
@@ -184,7 +187,7 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       if (seen.busy) return 'busy';
       if (seen.composer !== 'one') return 'no_composer';
       if (!seen.empty || seen.attachments) return 'draft_present';
-      return await submit(offer, tab, seen.documentId);
+      return await submit(offer, tab, seen.documentId, at);
     } finally { running = false; }
   }
 
@@ -199,7 +202,9 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
 
   /** The popup's requests, one at a time: allow or stop a chat (at once, never waiting on a pass), the status, the watcher port, the optional token. */
   let queue: Promise<unknown> = Promise.resolve();
-  function control(message: { op?: string; prompt?: string; token?: string; port?: string }) {
+  function control(message: { op?: string; prompt?: string; token?: string; port?: string }): Promise<unknown> {
+    // Reads (status, the allow state, the port) never wait in line, so Stop is never held up by a slow watcher.
+    if (message.op === 'status' || message.op === 'allowed' || (message.op === 'port' && message.port === undefined)) return read(message);
     const run = queue.then(() => change(message), () => change(message));
     queue = run.catch(() => {});
     return run;
@@ -209,10 +214,22 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     const prompt = typeof message.prompt === 'string' && /^[A-Za-z0-9_-]{10,128}$/.test(message.prompt) ? message.prompt : null;
     if (message.op === 'allow' && prompt) { await browser.storage.local.set({ studioAllowed: [...new Set([...list, prompt])].slice(-50) }); void loop(); return { allowed: true }; }
     if (message.op === 'stop' && prompt) { await browser.storage.local.set({ studioAllowed: list.filter(id => id !== prompt) }); return { allowed: false }; }
-    if (message.op === 'allowed' && prompt) return { allowed: list.includes(prompt) };
     if (message.op === 'token' && typeof message.token === 'string' && message.token.length <= 128) { await browser.storage.local.set({ studioToken: message.token.trim() }); void loop(); return { ok: true }; }
-    if (message.op === 'port' && typeof message.port === 'string' && /^\d{2,5}$/.test(message.port) && Number(message.port) <= 65535) { await browser.storage.local.set({ studioURL: `http://127.0.0.1:${Number(message.port)}` }); void loop(); return { ok: true }; }
-    if (message.op === 'port') return { port: new URL((await local()).url).port };
+    if (message.op === 'port') {
+      const port = typeof message.port === 'string' && /^[1-9]\d{3,4}$/.test(message.port) ? Number(message.port) : 0;
+      if (port < 1025 || port > 65535) return { ok: false, error: 'Use a port from 1025 to 65535' };
+      await browser.storage.local.set({ studioURL: `http://127.0.0.1:${port}` }); void loop(); return { ok: true };
+    }
+    return { error: 'unknown' };
+  }
+  async function read(message: { op?: string; prompt?: string }) {
+    const { allowed: list, url } = await local();
+    const prompt = typeof message.prompt === 'string' && /^[A-Za-z0-9_-]{10,128}$/.test(message.prompt) ? message.prompt : null;
+    if (message.op === 'allowed' && prompt) return { allowed: list.includes(prompt) };
+    if (message.op === 'port') return { port: new URL(url).port };
+    // Nothing is sent to a watcher before you allow a chat or save its token.
+    const { studioToken } = await browser.storage.local.get(['studioToken']);
+    if (message.op === 'status' && !list.length && !studioToken) return { ok: false, status: 0, body: { error: 'nothing_allowed' } };
     if (message.op === 'status') { const next = await watcher('/studio/next', {}); return { ok: next.ok, status: next.status, body: next.body }; }
     return { error: 'unknown' };
   }

@@ -567,7 +567,10 @@ test('review of the merge: nothing is sent before a chat is allowed, the pairing
   assert.equal(await studio.tick(), 'idle'); assert.deepEqual(seen, []);
   await studio.control({ op: 'port', port: '4400' });
   assert.equal(local.studioURL, 'http://127.0.0.1:4400');
-  assert.deepEqual(await studio.control({ op: 'port', port: 'evil.example' }), { port: '4400' });
+  for (const port of ['evil.example', '00001', '1024', '70000']) assert.equal(((await studio.control({ op: 'port', port })) as any).ok, false, port);
+  assert.deepEqual(await studio.control({ op: 'port' }), { port: '4400' });
+  // Nothing allowed and no token: opening the popup sends nothing either.
+  assert.equal(((await studio.control({ op: 'status' })) as any).body.error, 'nothing_allowed'); assert.deepEqual(seen, []);
   await studio.control({ op: 'allow', prompt: ID });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(await studio.tick(), 'idle');
@@ -588,4 +591,23 @@ test('review of the merge: nothing is sent before a chat is allowed, the pairing
   assert.equal((await call(proof, origin)).status, 200);
   assert.equal((await call('k'.repeat(43), origin)).status, 401);
   assert.equal((await call(proof)).status, 401);
+});
+
+test('re-review: Stop never waits behind a slow status read, and a port change mid-message keeps its watcher', async t => {
+  let release!: () => void; const held = new Promise<void>(resolve => { release = resolve; });
+  let holding = false;
+  const x = await extension(t, { hold: async at => { if (holding && at === '/studio/next') await held; } });
+  holding = true;
+  const status = x.studio.control({ op: 'status' });
+  await x.studio.control({ op: 'stop', prompt: ID });
+  assert.deepEqual(x.local.studioAllowed, []);
+  holding = false; release(); await status;
+
+  let y!: Awaited<ReturnType<typeof extension>>;
+  y = await extension(t, { hold: async at => { if (at === '/studio/verify') await y.studio.control({ op: 'port', port: '5999' }); } });
+  await y.staged();
+  const view = page(); y.tabs.set(1, view);
+  assert.equal(await y.studio.tick(), 'submitted');
+  assert.deepEqual(view.clicks, ['run']); assert.equal(y.watch.current!.state, 'submitted');
+  assert.equal(y.local.studioURL, 'http://127.0.0.1:5999');
 });

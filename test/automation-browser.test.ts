@@ -641,6 +641,10 @@ test('a managed copy from before the AI Studio files still verifies; a partial o
   const f = fixture(t);
   prepareManaged(f.layout, f.source);
   for (const name of ['studio.js', 'popup.js', 'popup.html']) rmSync(join(f.layout.extension, name));
+  // A newer copy that lost the files is not taken for an older one.
+  writeFileSync(join(f.layout.extension, 'manifest.json'), JSON.stringify({ host_permissions: ['http://127.0.0.1/*', 'https://chatgpt.com/*', 'https://aistudio.google.com/*'], action: {} }), { mode: 0o600 });
+  assert.throws(() => verifyManaged(f.layout), /unexpected assets|Missing/);
+  writeFileSync(join(f.layout.extension, 'manifest.json'), JSON.stringify({ host_permissions: ['http://127.0.0.1/*', 'https://chatgpt.com/*'] }), { mode: 0o600 });
   verifyManaged(f.layout);
   writeFileSync(join(f.layout.extension, 'studio.js'), 'half an update', { mode: 0o600 });
   assert.throws(() => verifyManaged(f.layout), /unexpected assets|Missing/);
