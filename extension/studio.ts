@@ -20,6 +20,7 @@ export interface StudioBrowser {
     onDetach?: { addListener(listener: (source: { tabId?: number }, reason: string) => void): void };
     attach(target: { tabId: number }, version: string): Promise<unknown>;
     detach(target: { tabId: number }): Promise<unknown>;
+    getTargets?(): Promise<{ tabId?: number; attached: boolean }[]>;
     sendCommand(target: { tabId: number }, method: string, params: Record<string, unknown>): Promise<unknown>;
   };
 }
@@ -59,36 +60,35 @@ export function studioPage(action: 'inspect' | 'write' | 'press' | 'clear', expe
     run: typeof run === 'object' ? (run.disabled ? 'disabled' : 'ready') : run };
   if (action === 'inspect') return page;
   if (typeof composer !== 'object' || prompt !== expected || busy || attachments) return { ok: false, page };
-  const owned = composer.getAttribute('data-crossfeed') === mark && mark !== '';
-  const fill = (text: string) => {
-    const typed = text === '' ? document.execCommand('delete') : document.execCommand('insertText', false, text);
-    if (!typed || composer.value !== text) {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, text);
-      composer.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    return composer.value === text;
-  };
+  const owned = () => composer.getAttribute('data-crossfeed') === mark && mark !== '';
+  const unclaimed = () => composer.value === '' && composer.getAttribute('data-crossfeed') === null;
+  const ours = () => owned() && composer.value === message;
+  // Focus, selection and native editing can run the page's draft-restoration handlers.
+  // Never follow up a refused or transformed edit by assigning the textarea's value.
+  const fill = (text: string) => (text === '' ? document.execCommand('delete') : document.execCommand('insertText', false, text)) && composer.value === text;
   const focused = () => {
     composer.focus();
     if (document.activeElement !== composer) return false;
     composer.select();
-    return composer.selectionStart === 0 && composer.selectionEnd === composer.value.length;
+    return document.activeElement === composer && composer.selectionStart === 0 && composer.selectionEnd === composer.value.length;
   };
   // `wrote` is true only when this call put text into the composer; nothing else is ever cleared.
   if (action === 'write') {
-    if (composer.value !== '' || !mark || !focused()) return { ok: false, wrote: false, page };
+    if (!mark || !unclaimed() || !focused() || !unclaimed() || !fill(message) || composer.getAttribute('data-crossfeed') !== null) return { ok: false, wrote: false, page };
     composer.setAttribute('data-crossfeed', mark);
-    return { ok: fill(message), wrote: true, page };
+    return { ok: true, wrote: true, page };
   }
   if (action === 'clear') {
-    if (!owned || composer.value !== message || !focused()) return { ok: false, page };
+    if (!ours() || !focused() || !ours()) return { ok: false, page };
     const cleared = fill('');
+    if (!owned()) return { ok: false, page };
     composer.removeAttribute('data-crossfeed');
     return { ok: cleared, page };
   }
   // press: the marked composer holding exactly the message, nothing generating, one enabled Run, in this very step.
-  if (!owned || composer.value !== message || typeof run !== 'object' || run.disabled) return { ok: false, page };
+  if (!ours() || typeof run !== 'object' || run.disabled) return { ok: false, page };
   run.click();
+  if (owned()) composer.removeAttribute('data-crossfeed');
   return { ok: true, page };
 }
 
@@ -107,6 +107,9 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   const pairingProof = async (key: string) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   // Stop invalidates the in-flight pass immediately, before its queued allowlist write.
   const stopping = new Map<string, symbol>();
+  let generation = 0;
+  const revokedAt = new Map<string, number>();
+  const current = (prompt: string, pass: number) => !stopping.has(prompt) && (revokedAt.get(prompt) ?? 0) <= pass;
   // Only this authenticated response names a chat; never copy it to the user's allowlist.
   const allowed = async (prompt: string, watcherPrompt: unknown) => {
     const lists = await browser.storage.local.get(['studioAllowed', 'studioStopped']);
@@ -120,7 +123,7 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   const sameTab = (tab: StudioTab, prompt: string) => promptOf(tab.url) === prompt && (!tab.pendingUrl || promptOf(tab.pendingUrl) === prompt);
   const unique = async (tab: number, prompt: string) => {
     const tabs = await chatTabs(prompt);
-    return tabs.length === 1 && tabs[0].id === tab && sameTab(await browser.tabs.get(tab), prompt);
+    return !(wake?.tab === tab && wake.state === 'releasing') && tabs.length === 1 && tabs[0].id === tab && sameTab(tabs[0], prompt);
   };
   // `at` pins a message's calls to the watcher that handed it out, address and credential together, whatever changes meanwhile.
   async function watcher(route: string, body?: Record<string, unknown>, at?: Endpoint) {
@@ -146,7 +149,7 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   };
   const until = async (test: () => Promise<boolean>, ms: number) => { for (let waited = 0; ; waited += 250) { if (await test()) return true; if (waited >= ms) return false; await pause(250); } };
 
-  async function submit(offer: Offer, tab: number, documentId: string, at: Endpoint, stillAllowed: () => Promise<boolean>): Promise<string> {
+  async function submit(offer: Offer, tab: number, documentId: string, at: Endpoint, pass: number, stillAllowed: () => Promise<boolean>): Promise<string> {
     const claim = await watcher('/studio/claim', { id: offer.id }, at);
     if (!claim.ok || typeof claim.body?.message !== 'string' || claim.body.sha256 !== offer.sha256 || await sha256(claim.body.message) !== offer.sha256) return 'claim_refused';
     const message: string = claim.body.message;
@@ -166,6 +169,8 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       const verified = await watcher('/studio/verify', { id: offer.id }, at);
       if (!verified.ok) return fail('the watcher did not clear the message for writing');
       if (!(await stillAllowed())) return fail('the chat was revoked while Crossfeed took the message');
+      if (!await unique(tab, offer.prompt)) return fail('the chat is no longer shown in exactly one tab');
+      if (!current(offer.prompt, pass)) return fail('the chat is no longer allowed');
       const written = await page(tab, documentId, 'write', offer.prompt, message, mark);
       wrote = written.wrote === true;
       if (!written.ok) return fail(wrote ? 'the composer did not take the message exactly; check the chat' : 'the page changed before Crossfeed wrote the message, or the composer could not be focused');
@@ -175,12 +180,16 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       await browser.storage.session.set({ studioInflight: { ...inflight, phase: 'permitted' } });
       const permit = await watcher('/studio/authorize', { id: offer.id }, at);
       if (!permit.ok) return fail('no permit to press Run');
-      if (!await unique(tab, offer.prompt).catch(() => false)) return fail('the chat is no longer shown in exactly one tab');
       if (!(await stillAllowed())) return fail('the chat is no longer allowed');
+      // A tab opened in the instant between the final query and the click is a residual browser race.
+      // No credential, storage or other async work between that query, the generation fence and dispatch.
+      if (!await unique(tab, offer.prompt)) return fail('the chat is no longer shown in exactly one tab');
+      if (!current(offer.prompt, pass)) return fail('the chat is no longer allowed');
       const pressed = await page(tab, documentId, 'press', offer.prompt, message, mark);
       if (!pressed.ok) return fail('the page changed right before Run');
       wrote = false;
       const started = await until(async () => { const seen: Page = await page(tab, documentId, 'inspect', null, message); return seen.busy || seen.empty; }, 15000);
+      if (started) await session.set({ studioAwaiting: offer.prompt });
       await report(offer.id, started ? 'submitted' : 'failed', started ? undefined : 'Run was pressed but nothing started; check the chat', at);
       return started ? 'submitted' : 'failed';
     } catch {
@@ -195,10 +204,11 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   async function tick(): Promise<string> {
     if (running) return 'running';
     running = true;
+    const pass = generation;
     try {
       await recovered;
       // A message still held when a pass starts was left by an extension that stopped mid-flight.
-      const { studioInflight } = await browser.storage.session.get(['studioInflight']) as { studioInflight?: Inflight & { pending?: { outcome: 'submitted' | 'failed'; detail?: string } } };
+      const { studioInflight, studioAwaiting } = await browser.storage.session.get(['studioInflight', 'studioAwaiting']) as { studioAwaiting?: string; studioInflight?: Inflight & { pending?: { outcome: 'submitted' | 'failed'; detail?: string } } };
       if (studioInflight) {
         // A report that never arrived is sent again as it was; otherwise the extension stopped mid-flight and the outcome is unknown.
         const pending = studioInflight.pending;
@@ -206,122 +216,161 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
         return 'failed';
       }
       const settings = await local();
-      if (!await canPoll(settings)) { await keepAwake(undefined); return 'idle'; }
+      if (!await canPoll(settings)) {
+        if (wake) void release(wake);
+        // Stay silent on the wire without an open Studio tab or explicit Allow, but
+        // explain a missing tab for the last known pending answer (also after restart).
+        return issue(studioAwaiting && !settings.stopped.includes(studioAwaiting) ? noTab : '') ? 'idle' : 'wake_unavailable';
+      }
       // Pin only the endpoint and credential (not the permission lists) for this offer and its two permits.
       const at: Endpoint = { url: settings.url, secret: settings.secret };
       const next = await watcher('/studio/next', {}, at);
-      if (!next.ok) { await keepAwake(undefined); return next.status === 401 ? 'unauthorized' : 'unreachable'; }
-      if (!await keepAwake(next.body)) return 'wake_unavailable';
+      if (!next.ok) { await keepAwake(undefined, pass); return next.status === 401 ? 'unauthorized' : 'unreachable'; }
+      const pending = answering(next.body) ? next.body.prompt : null;
+      if (typeof pending === 'string' && pending !== studioAwaiting) await session.set({ studioAwaiting: pending });
+      else if (!pending && studioAwaiting) await session.remove('studioAwaiting');
+      if (!await keepAwake(next.body, pass)) return 'wake_unavailable';
       const offer: Offer | null = next.body?.continuation ?? null;
       if (!offer || typeof offer.id !== 'string' || typeof offer.prompt !== 'string' || typeof offer.sha256 !== 'string') return 'idle';
       const named = next.body.prompt;
-      const stillAllowed = () => allowed(offer.prompt, named);
+      const stillAllowed = async () => await allowed(offer.prompt, named) && current(offer.prompt, pass);
       if (offer.prompt !== named || !await stillAllowed()) return 'not_allowed';
       const tabs = await chatTabs(offer.prompt);
       // Two tabs of one chat: one may hold your typing, so neither is used.
       if (tabs.length !== 1) return tabs.length ? 'several_tabs' : 'no_tab';
       const tab = tabs[0].id!;
+      if (wake?.tab === tab && wake.state === 'releasing') return 'wake_unavailable';
       const seen: (Page & { documentId?: string }) | null = await page(tab, null, 'inspect', null).catch(() => null);
       if (!seen || seen.prompt !== offer.prompt || !seen.documentId) return 'no_tab';
       if (seen.busy) return 'busy';
       if (seen.composer !== 'one') return 'no_composer';
       if (!seen.empty || seen.attachments) return 'draft_present';
-      return await submit(offer, tab, seen.documentId, at, stillAllowed);
+      return await submit(offer, tab, seen.documentId, at, pass, stillAllowed);
     } finally { running = false; }
   }
 
-  // Keep focus emulation enabled while the answer is pending. One guarded frame per pass also
-  // nudges occluded windows on macOS. The image is discarded, never stored or sent.
-  interface Lease { tab: number; prompt: string; owned: boolean; focused: boolean; detached?: string }
+  // One tab-bound, non-capturing debugger lease. Keep its identity visible to onDetach
+  // through confirmed detach AND durable Cancel, even when a timed-out call settles late.
+  interface Lease {
+    tab: number; prompt: string; state: 'held' | 'releasing'; owned: boolean; focused?: boolean;
+    detached?: boolean; stop?: Promise<unknown>; saved?: Promise<unknown>; retiring?: Promise<void>; finished?: Promise<void>;
+  }
   const debug = browser.debugger, session = browser.storage.session;
-  let wake: Lease | null = null, wakeIssue = '', retiring: Promise<unknown> = Promise.resolve();
+  let wake: Lease | null = null, wakeIssue = '';
+  const noTab = 'Open the watched chat in one AI Studio tab to keep it awake.';
+  const duplicateTabs = 'Close duplicate tabs of the watched chat, leaving one open.';
+  const answering = (body?: { state?: unknown } | null) => body?.state === 'submitted' || body?.state === 'answering';
+  function issue(message = '') {
+    if (message && wakeIssue !== message) console.warn('Crossfeed Studio:', message);
+    wakeIssue = message;
+    return !message;
+  }
   async function bounded<T>(call: Promise<T>) {
     let timer: ReturnType<typeof setTimeout>;
     try { return await Promise.race([call, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error('debugger timeout')), 5000); })]); }
     finally { clearTimeout(timer!); }
   }
-  // Forget synchronously: a pending pass may wake up after Stop, navigation or Cancel.
-  function release(lease: Lease | null, detached = false) {
-    if (!lease) return retiring;
-    if (wake === lease) wake = null;
-    if (lease.owned) {
-      lease.owned = false;
-      retiring = Promise.all([detached ? undefined : bounded(debug!.detach({ tabId: lease.tab })).catch(() => {}), session.remove('studioWake')]);
-    }
-    return retiring;
+  function saveLease(lease: Lease) {
+    const { tab, prompt, state } = lease;
+    return lease.saved = session.set({ studioWake: { tab, prompt, state } });
+  }
+  function confirmed(lease: Lease) {
+    lease.state = 'releasing';
+    lease.detached = true;
+    return lease.finished ??= (async () => {
+      await lease.saved;
+      await lease.stop;
+      await session.remove('studioWake');
+      await lease.stop; // Cancel may itself have woken this worker during cleanup.
+      if (wake === lease) wake = null;
+    })();
+  }
+  function release(lease: Lease, recovering = false): Promise<void> {
+    lease.state = 'releasing';
+    if (!lease.owned) return Promise.resolve(); // attach callback owns late-success cleanup
+    if (lease.detached) return confirmed(lease);
+    return lease.retiring ??= (async () => {
+      await lease.saved;
+      if (lease.detached) return confirmed(lease);
+      await saveLease(lease);
+      if (recovering) {
+        // The ChatGPT poller uses the same extension debugger. A saved tab ID alone is
+        // not proof that a currently attached debugger on that tab belongs to Studio.
+        const targets = await debug!.getTargets?.();
+        if (targets && !targets.some(target => target.tabId === lease.tab && target.attached)) {
+          await confirmed(lease); return;
+        }
+        if (!sameTab(await browser.tabs.get(lease.tab), lease.prompt)) return;
+      }
+      if (!lease.detached) await debug!.detach({ tabId: lease.tab });
+      await confirmed(lease);
+    })().catch(() => { /* Unknown detach outcome: retain the releasing record until onDetach or recovery. */ });
+  }
+  function detached(lease: Lease, reason: string) {
+    lease.detached = true;
+    if (reason === 'canceled_by_user') lease.stop = control({ op: 'stop', prompt: lease.prompt });
+    if (lease.owned) void confirmed(lease);
   }
 
-  // A detach can itself wake a suspended worker. Match it against the recorded lease before recovery.
-  const attaching = new Map<number, Lease>();
-  let startupDetaches: Map<number, string> | null = new Map();
+  // makeStudio is called at module scope: register before the very first recovery read.
+  // Until storage identifies the lease, buffer startup events (a Cancel must stick).
+  let startup: Map<number, string> | null = new Map();
   debug?.onDetach?.addListener(({ tabId }, reason) => {
     if (tabId === undefined) return;
-    startupDetaches?.set(tabId, reason);
-    if (wake?.tab !== tabId || !wake.owned) {
-      const pending = attaching.get(tabId);
-      if (pending) pending.detached = reason; // Not ours unless attach subsequently succeeds.
-      return;
-    }
-    const lease = wake;
-    void release(lease, true);
-    if (reason === 'canceled_by_user') void control({ op: 'stop', prompt: lease.prompt });
+    if (wake?.tab === tabId) detached(wake, reason);
+    else if (startup?.get(tabId) !== 'canceled_by_user') startup?.set(tabId, reason);
   });
   const recovered = debug ? session.get(['studioWake']).then(async ({ studioWake }) => {
     const saved = studioWake as Lease | undefined;
-    const reason = saved && startupDetaches?.get(saved.tab);
-    startupDetaches = null;
+    const reason = saved && startup?.get(saved.tab);
+    startup = null;
     if (!saved || !Number.isInteger(saved.tab) || typeof saved.prompt !== 'string') return;
-    await release({ ...saved, owned: true }, !!reason);
-    if (reason === 'canceled_by_user') await control({ op: 'stop', prompt: saved.prompt });
+    const lease: Lease = wake = { tab: saved.tab, prompt: saved.prompt, state: 'releasing', owned: true };
+    if (reason) detached(lease, reason);
+    await bounded(release(lease, true)).catch(() => {});
   }) : Promise.resolve();
   browser.tabs?.onUpdated?.addListener((tab, change) => {
     if (wake?.tab === tab && (change.status === 'loading' || change.url !== undefined && promptOf(change.url) !== wake.prompt)) void release(wake);
   });
 
-  async function keepAwake(body: { state?: unknown; prompt?: unknown } | undefined) {
-    wakeIssue = '';
-    if (!debug) return true;
+  async function keepAwake(body: { state?: unknown; prompt?: unknown } | undefined, pass: number) {
     let lease = wake;
     try {
       const prompt = body?.prompt;
-      const tabs = typeof prompt === 'string' && (body?.state === 'submitted' || body?.state === 'answering') && await allowed(prompt, body.prompt) ? await chatTabs(prompt) : [];
+      const pending = typeof prompt === 'string' && answering(body)
+        && await allowed(prompt, prompt) && current(prompt, pass);
+      const tabs = pending ? await chatTabs(prompt) : [];
       const tab = tabs.length === 1 ? tabs[0].id : undefined;
-      if (lease && (lease.tab !== tab || lease.prompt !== prompt)) await release(lease);
-      if (tab === undefined || typeof prompt !== 'string') return true;
-      await retiring;
-      lease = wake ??= { tab, prompt, owned: false, focused: false };
-      const valid = async () => await allowed(prompt, body?.prompt) && await unique(tab, prompt) && wake === lease;
+      if (lease && (lease.state === 'releasing' || lease.tab !== tab || lease.prompt !== prompt)) await bounded(release(lease));
+      if (!pending) return issue();
+      if (tab === undefined) return issue(tabs.length ? duplicateTabs : noTab);
+      if (!debug || wake?.state === 'releasing') return issue('Could not keep the tab awake: the debugger is unavailable or still releasing.');
       const target = { tabId: tab };
-      if (!lease.owned) {
-        if (!await valid()) { await release(lease); return true; }
-        if (attaching.has(tab)) throw Error('attachment pending');
-        attaching.set(tab, lease);
-        const candidate = lease;
-        // An attach may finish after revocation or timeout. Only a confirmed success owns a debugger;
-        // release that late attachment without issuing any page commands or retrying a failed attach.
+      const eligible = async () => await allowed(prompt, prompt) && await unique(tab, prompt);
+      if (!wake) {
+        if (!await eligible() || !current(prompt, pass)) return issue();
+        const candidate: Lease = lease = wake = { tab, prompt, state: 'held', owned: false };
         await bounded(debug.attach(target, '1.3').then(async () => {
-          if (candidate.detached) {
-            await release(candidate, true);
-            if (candidate.detached === 'canceled_by_user') await control({ op: 'stop', prompt });
-            return;
-          }
-          if (wake !== candidate) { await bounded(debug.detach(target)).catch(() => {}); return; }
           candidate.owned = true;
-          await session.set({ studioWake: { tab, prompt } });
-        }).finally(() => attaching.delete(tab)));
+          if (candidate.detached) await confirmed(candidate);
+          else if (candidate.state === 'releasing') await release(candidate);
+          else await saveLease(candidate);
+        }, error => { if (wake === candidate) wake = null; throw error; }));
       }
-      if (!lease.focused) {
-        if (!await valid()) { await release(lease); return true; }
+      const held = wake;
+      if (!held || held !== lease) return issue();
+      const valid = async () => await eligible() && current(prompt, pass) && wake === held && held.state === 'held' && !held.detached;
+      if (!held.focused) {
+        if (!await valid()) { await bounded(release(held)); return issue(); }
         await bounded(debug.sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
-        lease.focused = true;
+        held.focused = true;
       }
-      if (!await valid()) { await release(lease); return true; }
-      await bounded(debug.sendCommand(target, 'Page.captureScreenshot', { format: 'jpeg', quality: 1 }));
-      return true;
+      if (!await valid()) { await bounded(release(held)); return issue(); }
+      await bounded(debug.sendCommand(target, 'Page.setWebLifecycleState', { state: 'active' }));
+      return issue();
     } catch {
-      await release(lease);
-      wakeIssue = 'Could not keep the tab awake: the debugger may be busy or unavailable.';
-      return false;
+      if (lease && wake === lease) void release(lease);
+      return issue('Could not keep the tab awake: the debugger may be busy or unavailable.');
     }
   }
 
@@ -336,16 +385,17 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
 
   /** The popup's requests, one at a time: allow or stop a chat (at once, never waiting on a pass), the status, the watcher port, the optional token. */
   let queue: Promise<unknown> = Promise.resolve();
-  function control(message: { op?: string; prompt?: string; token?: string; port?: string }): Promise<unknown> {
+  function control(message: { op?: string; prompt?: string; token?: string; port?: string }, ready: Promise<unknown> = Promise.resolve()): Promise<unknown> {
     // Reads (status, the allow state, the port) never wait in line, so Stop is never held up by a slow watcher.
-    if (message.op === 'status' || message.op === 'allowed' || (message.op === 'port' && message.port === undefined)) return read(message);
+    if (message.op === 'status' || message.op === 'allowed' || (message.op === 'port' && message.port === undefined)) return ready.then(() => read(message));
     const prompt = message.op === 'stop' && message.prompt;
     const mark = Symbol();
     if (prompt) {
+      revokedAt.set(prompt, ++generation);
       stopping.set(prompt, mark);
-      if (wake?.prompt === prompt) void release(wake);
+      if (wake?.prompt === prompt && !wake.detached) void release(wake);
     }
-    const run = queue.then(() => change(message)).finally(() => {
+    const run = queue.then(() => ready).then(() => change(message)).finally(() => {
       if (prompt && stopping.get(prompt) === mark) stopping.delete(prompt);
     });
     queue = run.catch(() => {});
@@ -374,6 +424,12 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       const named = next.ok ? next.body?.prompt : undefined;
       const permitted = !!prompt && await allowed(prompt, named);
       if (message.op === 'allowed') return { allowed: permitted };
+      // A token also permits a popup-only lookup with no open tabs, before the first wake pass.
+      if (answering(next.body) && typeof named === 'string' && await allowed(named, named)) {
+        const tabs = await chatTabs(named);
+        if (tabs.length !== 1) issue(tabs.length ? duplicateTabs : noTab);
+        else if (wakeIssue === noTab || wakeIssue === duplicateTabs) issue();
+      } else if (next.ok) issue();
       return { ...next, wakeIssue, allowed: permitted, watcherNamed: permitted && prompt === named };
     }
     return { error: 'unknown' };

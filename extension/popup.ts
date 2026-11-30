@@ -39,9 +39,11 @@ async function refresh() {
   if (request !== revision) return;
   if (prompt) render(next.allowed, next.watcherNamed);
   const body = next?.body;
-  watcher.textContent = next?.ok ? `Watcher: ${body.state}${body.paused ? ` (${body.paused})` : ''}${prompt && body.prompt && body.prompt !== prompt ? '; it watches another chat' : ''}${next.wakeIssue ? `; ${next.wakeIssue}` : ''}`
+  watcher.textContent = next?.ok ? `Watcher: ${body.state}${body.paused ? ` (${body.paused})` : ''}${prompt && body.prompt && body.prompt !== prompt ? '; it watches another chat' : ''}`
+  : next?.body?.error === 'nothing_allowed' && next.wakeIssue ? 'Last known watcher: awaiting an answer.'
   : next?.body?.error === 'nothing_allowed' ? 'Allow a chat to connect to the watcher.'
   : next?.status === 401 ? 'The watcher does not recognise this extension: pair it with the local server, or paste the watcher token below.'
   : 'No watcher running. Start crossfeed-chat studio watch for this chat.';
+  if (next?.wakeIssue) watcher.textContent += ` ${next.wakeIssue}`;
 }
 await refresh();

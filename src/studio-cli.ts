@@ -12,7 +12,7 @@ import { Pairing } from './pairing.ts';
 import type { Runner } from './studio-drive.ts';
 import { StudioLedger, instructions, newTask, parsePrompt, planStep, withPending, writeLocal, DEFAULT_LIMITS } from './studio.ts';
 
-export const studioHelp = `Crossfeed Chat · AI Studio bridge (phase 1: read-only, a person presses Run)
+export const studioHelp = `Crossfeed Chat · AI Studio bridge
   studio instructions --root REPO [--task ID]
         Print the instructions to paste into an AI Studio chat, with a new task id.
   studio list [--name TEXT]
@@ -21,12 +21,12 @@ export const studioHelp = `Crossfeed Chat · AI Studio bridge (phase 1: read-onl
         Read the saved conversation. If Gemini's last finished answer holds a crossfeed-request
         block, run its read-only operations on REPO and stage the real results in the
         conversation's composer (pendingInputs). Then reopen the chat in AI Studio, check the
-        composer and press Run. Never runs a request twice and never overwrites your own draft.
+        composer; you press Run. Drive staging is a best-effort check-then-write: do not type in that chat while step runs.
   studio watch --root REPO --drive FILE_ID [--task ID] [--port 4329] [--interval 5] [--max-turns 40] [--submit-timeout 60] [--out FILE]
         Keep the conversation going until Gemini's crossfeed-final answer: each finished request
-        is run, and the Crossfeed Chat extension types the results into the chat's empty composer
+        is run, and the extension continues the chat: it types the results into the empty composer
         and presses Run once. Never writes Drive. --submit-timeout limits the minutes to confirm delivery.
-        Pauses (exit 2) instead of guessing when anything is uncertain.
+        Hidden-window wake is best effort. Pauses (exit 2) instead of guessing when anything is uncertain.
   studio token
         Print the token for the Crossfeed Chat extension's popup (not needed when it is paired with the local server).
   All Drive commands accept --gws-config DIR to use a separate gws sign-in (the AI Studio account).`;
@@ -132,7 +132,9 @@ async function watchMain(flags: WatchFlags, directory: string, runner: Runner, i
   // secret, never the secret. Pairings are re-read on each request, so a revoke applies at once.
   const pairings = path.dirname(directory);
   server = await serveWatch(watch, extensionToken(directory), port, (secret, origin) => { try { return new Pairing(pairings).authenticateProof(secret, origin); } catch { return false; } });
-  io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'Open the chat in AI Studio and allow it from the Crossfeed Chat toolbar icon; it continues the chat after each staged step.' }));
+  if (watch.paused) watch.note({ event: 'paused', reason: watch.paused,
+    next: `Check the chat. To start over, move ${watch.file} aside and keep the ledger; nothing is resent automatically.` });
+  else io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'Open the chat in one AI Studio tab. The extension continues it unless you choose Stop.' }));
   let result: string = 'waiting', failures = 0;
     while (!io.signal?.aborted) {
       try { result = await watch.tick(); failures = 0; }

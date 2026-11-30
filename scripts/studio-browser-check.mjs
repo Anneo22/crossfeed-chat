@@ -3,6 +3,7 @@
 // It needs playwright-core somewhere on disk; nothing is installed into this repository.
 //   PLAYWRIGHT_CORE_DIR=/path/containing/node_modules/ CHROMIUM=/path/to/chromium node scripts/studio-browser-check.mjs
 // Without touching the popup or allowlist, passes when Run is pressed exactly once and the watcher ends on the final answer.
+// With E2E_FOCUS_DRAFT="some text", focus restores a saved draft; the watcher must pause without typing or pressing Run.
 // With E2E_DRAFT="some text" in the composer, passes when nothing is pressed and the text stays.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,6 +43,7 @@ const html = () => {
   return `<!doctype html><title>Stand-in AI Studio</title><textarea aria-label="Enter a prompt"></textarea><button aria-label="Run">Run keyboard_return</button><button>Run settings</button>
 <script>
 const area = document.querySelector('textarea'); area.value = ${JSON.stringify(process.env.E2E_DRAFT || pending)};
+if (${JSON.stringify(!!process.env.E2E_FOCUS_DRAFT)}) area.addEventListener('focus', () => { area.value = ${JSON.stringify(process.env.E2E_FOCUS_DRAFT || '')}; }, { once: true });
 area.addEventListener('input', () => { window.typed = (window.typed || 0) + 1; });
 const run = document.querySelector('button[aria-label="Run"]');
 run.addEventListener('click', async () => {
@@ -107,4 +109,5 @@ try {
 }
 console.log(JSON.stringify(result, null, 2));
 fs.rmSync(work, { recursive: true, force: true });
-process.exitCode = process.env.E2E_DRAFT ? (result && result.runs === 0 && result.composer === process.env.E2E_DRAFT ? 0 : 1) : (result && result.watcherExit === 0 && result.runs === 1 && result.final ? 0 : 1);
+// A focus handler that restores a draft must stop the pass before any write, not just before Run.
+process.exitCode = process.env.E2E_FOCUS_DRAFT ? (result.watcherExit === 2 && !result.runs && !result.typed && result.composer === process.env.E2E_FOCUS_DRAFT ? 0 : 1) : process.env.E2E_DRAFT ? (result && result.runs === 0 && result.composer === process.env.E2E_DRAFT ? 0 : 1) : (result && result.watcherExit === 0 && result.runs === 1 && result.final ? 0 : 1);

@@ -20,7 +20,7 @@ const studioReady = ready.then(() => chrome.alarms.create(studioAlarm, {periodIn
 chrome.runtime.onMessage.addListener((message: PairingMessage, sender: Sender, sendResponse: (response: PairingResponse) => void) => {
   // Only this extension's own toolbar popup controls the AI Studio side; web pages cannot reach it.
   if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('popup.html') && message?.type === 'studio') {
-    void studioReady.then(() => studio.control(message as {op?: string; prompt?: string})).then(sendResponse as (response: unknown) => void, () => (sendResponse as (response: unknown) => void)({ error: 'failed' }));
+    void studio.control(message as {op?: string; prompt?: string}, studioReady).then(sendResponse as (response: unknown) => void, () => (sendResponse as (response: unknown) => void)({ error: 'failed' }));
     return true;
   }
   if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('options.html') || message?.type !== 'pairing') return;

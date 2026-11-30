@@ -428,7 +428,7 @@ async function extension(t: import('node:test').TestContext, options: { paired?:
   const debug: string[] = [];
   const event = <T extends unknown[]>() => {
     const listeners: ((...args: T) => void)[] = [];
-    return { addListener: (listener: (...args: T) => void) => listeners.push(listener), fire: (...args: T) => listeners.forEach(listener => listener(...args)) };
+    return { reset: () => { listeners.length = 0; }, addListener: (listener: (...args: T) => void) => listeners.push(listener), fire: (...args: T) => listeners.forEach(listener => listener(...args)) };
   };
   const detached = event<[{ tabId: number }, string]>(), updated = event<[number, { url: string }]>();
   const browser = {
@@ -436,7 +436,7 @@ async function extension(t: import('node:test').TestContext, options: { paired?:
       onDetach: detached,
       attach: async (target: { tabId: number }) => { debug.push(`attach ${target.tabId}`); },
       detach: async (target: { tabId: number }) => { debug.push(`detach ${target.tabId}`); },
-      sendCommand: async (target: { tabId: number }, method: string, params: Record<string, unknown>) => { if (method === 'Emulation.setFocusEmulationEnabled') assert.deepEqual(params, { enabled: true }); debug.push(`${method} ${target.tabId}`); },
+      sendCommand: async (target: { tabId: number }, method: string, params: Record<string, unknown>) => { if (method === 'Emulation.setFocusEmulationEnabled') assert.deepEqual(params, { enabled: true }); if (method === 'Page.setWebLifecycleState') assert.deepEqual(params, { state: 'active' }); debug.push(`${method} ${target.tabId}`); },
     },
     storage: { local: area(local), session: area(session) },
     tabs: { onUpdated: updated, query: async ({ url }: { url: string }) => [...tabs].filter(([, view]) => url === 'https://aistudio.google.com/*' && view.url.startsWith('https://aistudio.google.com/')).map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
@@ -468,7 +468,7 @@ test('watcher consent: the named chat continues without Allow or a token', async
   assert.equal(await x.studio.tick(), 'submitted');
   assert.deepEqual(view.clicks, ['run']);
   assert.deepEqual(x.local.studioAllowed, []); // This pass never grants persistent permission.
-  await x.studio.tick(); assert.ok(x.debug.includes('Page.captureScreenshot 1'));
+  await x.studio.tick(); assert.ok(x.debug.includes('Page.setWebLifecycleState 1'));
   const status = await x.studio.control({ op: 'status', prompt: ID }) as any;
   assert.equal(status.allowed, true); assert.equal(status.watcherNamed, true);
   assert.equal((await x.studio.control({ op: 'status', prompt: 'another_chat_123' }) as any).allowed, false);
@@ -734,21 +734,21 @@ test('live: a save that leaves Drive version unchanged is still seen, so the nex
   assert.equal(watch.next().continuation?.request, 'r2');
 });
 
-test('live: while Gemini answers, the extension keeps the chat tab drawing, and lets it go once the answer is on Drive', async t => {
+test('live: while Gemini answers, the extension keeps the chat tab active without capturing it, and lets it go once the answer is on Drive', async t => {
   const x = await extension(t); const message = await x.staged();
   const view = page(); x.tabs.set(1, view);
   assert.equal(await x.studio.tick(), 'submitted');
   assert.deepEqual(x.debug, []);
-  // The answer is pending: each pass asks Chrome for one frame of that tab, attaching only once.
+  // The answer is pending: each pass asks Chrome to keep the page active, attaching only once.
   await x.studio.tick(); await x.studio.tick();
-  assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.captureScreenshot 1', 'Page.captureScreenshot 1']);
+  assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.setWebLifecycleState 1', 'Page.setWebLifecycleState 1']);
   // Stopping the chat lets the tab go at once.
   x.local.studioStopped = [ID];
   await x.studio.tick();
   assert.equal(x.debug.at(-1), 'detach 1');
   x.local.studioStopped = []; x.debug.length = 0;
   await x.studio.tick();
-  assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.captureScreenshot 1']);
+  assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.setWebLifecycleState 1']);
   // Drive shows the message and the next request: the watcher moves on, and the tab is let go.
   x.f.fake.save(userTurn(message));
   x.f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list', path: '.' }] }));
@@ -769,7 +769,7 @@ test('delivery keeps the tab awake through partial saves and a watcher restart, 
   x.f.fake.save(userTurn(x.message)); await x.watch.tick();
   assert.deepEqual(x.watch.next(), { prompt: ID, state: 'answering', paused: null, continuation: null });
   assert.throws(() => x.watch.claim('anything'), /not available/);
-  await x.studio.tick(); assert.ok(x.debug.includes('Page.captureScreenshot 1'));
+  await x.studio.tick(); assert.ok(x.debug.includes('Page.setWebLifecycleState 1'));
   const other = x.f.make(); t.after(() => other.close());
   assert.equal(other.next().state, 'answering');
   x.f.fake.save(d => d.chunkedPrompt.chunks.push({ role: 'model', text: 'partial' }));
@@ -822,10 +822,10 @@ for (const action of ['Stop', 'navigation'] as const) test(action + ' releases a
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(x.debug.includes('detach 1'));
   } finally { resume.resolve(); await pass; }
-  assert.ok(!x.debug.includes('Page.captureScreenshot 1'));
+  assert.ok(!x.debug.includes('Page.setWebLifecycleState 1'));
 });
 
-for (const change of ['url', 'allow', 'duplicate'] as const) test('attach rechecks ' + change + ' before drawing', async t => {
+for (const change of ['url', 'allow', 'duplicate'] as const) test('attach rechecks ' + change + ' before waking', async t => {
   const x = await pending(t);
   x.browser.debugger.attach = async () => {
     if (change === 'url') x.tabs.get(1)!.url = 'https://example.org/';
@@ -845,7 +845,7 @@ test('unknown debugger contention is reported and never detached or retried in t
 
 test('a new background releases only the recorded wake lease, even with no chat allowed', async t => {
   const x = await pending(t); await x.studio.tick();
-  assert.deepEqual(x.session.studioWake, { tab: 1, prompt: ID });
+  assert.deepEqual(x.session.studioWake, { tab: 1, prompt: ID, state: 'held' });
   x.local.studioStopped = [ID]; x.local.studioAllowed = []; x.debug.length = 0; x.tabs.set(2, page({ prompt: 'not_our_chat123' }));
   const restarted = x.start(); await restarted.tick(); await restarted.tick();
   assert.deepEqual(x.debug, ['detach 1']); assert.equal(x.session.studioWake, undefined);
@@ -854,17 +854,17 @@ test('a new background releases only the recorded wake lease, even with no chat 
 test('Cancel on the debugging bar revokes just its chat until explicitly allowed again', async t => {
   const x = await pending(t); await x.studio.tick(); x.debug.length = 0;
   x.detached.fire({ tabId: 2 }, 'canceled_by_user');
-  await x.studio.tick(); assert.deepEqual(x.debug, ['Page.captureScreenshot 1']); x.debug.length = 0;
+  await x.studio.tick(); assert.deepEqual(x.debug, ['Page.setWebLifecycleState 1']); x.debug.length = 0;
   x.detached.fire({ tabId: 1 }, 'canceled_by_user');
   await x.studio.tick(); await x.studio.tick(); assert.deepEqual(x.debug, []);
   assert.deepEqual(await x.studio.control({ op: 'allowed', prompt: ID }), { allowed: false });
   assert.equal(x.session.studioWake, undefined);
   await x.studio.control({ op: 'allow', prompt: ID });
-  for (let tries = 0; !x.debug.includes('Page.captureScreenshot 1') && tries < 50; tries++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(x.debug.includes('Page.captureScreenshot 1'));
+  for (let tries = 0; !x.debug.includes('Page.setWebLifecycleState 1') && tries < 50; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(x.debug.includes('Page.setWebLifecycleState 1'));
 });
 
-test('an unresponsive debugger command expires and its late reply cannot draw the page', async t => {
+test('an unresponsive debugger command expires and its late reply cannot wake the page', async t => {
   const x = await pending(t); const resume = Promise.withResolvers<void>();
   x.browser.debugger.sendCommand = async (_, method) => { x.debug.push(method); await resume.promise; };
   const pass = x.studio.tick();
@@ -872,7 +872,149 @@ test('an unresponsive debugger command expires and its late reply cannot draw th
   try {
     assert.equal(await Promise.race([pass, new Promise(resolve => { timer = setTimeout(() => resolve('still blocked'), 6500); })]), 'wake_unavailable');
   } finally { clearTimeout(timer!); resume.resolve(); await pass; }
-  assert.ok(x.debug.includes('detach 1')); assert.ok(!x.debug.includes('Page.captureScreenshot'));
+  assert.ok(x.debug.includes('detach 1')); assert.ok(!x.debug.includes('Page.setWebLifecycleState'));
+});
+
+// Interrupt the last permission read with a completed Stop (and possibly a later Allow).
+for (const route of ['/studio/verify', '/studio/authorize']) for (const allowAgain of [false, true])
+  test('last gate: stale consent ' + route + ' allowAgain=' + allowAgain, async t => {
+    let armed = false;
+    const x = await extension(t, { hold: at => { if (at === route) armed = true; } });
+    await x.staged(); const view = page(); x.tabs.set(1, view);
+    const get = x.browser.storage.local.get;
+    x.browser.storage.local.get = async keys => {
+      const snapshot = await get(keys);
+      if (armed && keys.length === 2 && keys.includes('studioStopped')) {
+        armed = false; await x.studio.control({ op: 'stop', prompt: ID });
+        if (allowAgain) await x.studio.control({ op: 'allow', prompt: ID });
+      }
+      return snapshot;
+    };
+    assert.equal(await x.studio.tick(), 'failed'); assert.equal(armed, false);
+    assert.equal(x.calls.includes('write'), route === '/studio/authorize');
+    assert.deepEqual(view.clicks, []);
+  });
+
+for (const route of ['/studio/verify', '/studio/authorize']) test('last gate: duplicate during final consent read ' + route, async t => {
+  let armed = false;
+  const x = await extension(t, { hold: at => { if (at === route) armed = true; } });
+  await x.staged(); const view = page(); x.tabs.set(1, view);
+  const get = x.browser.storage.local.get;
+  x.browser.storage.local.get = async keys => {
+    if (armed && keys.length === 2 && keys.includes('studioStopped')) { armed = false; x.tabs.set(2, page({ composer: 'mine' })); }
+    return get(keys);
+  };
+  assert.equal(await x.studio.tick(), 'failed');
+  assert.equal(x.calls.includes('write'), route === '/studio/authorize'); assert.deepEqual(view.clicks, []);
+  assert.equal(x.tabs.get(2)!.composer.value, 'mine');
+});
+
+for (const route of ['/studio/verify', '/studio/authorize']) test('last gate: Stop and Allow while the final tab query is pending ' + route, async t => {
+  let armed = false;
+  const x = await extension(t, { hold: at => { if (at === route) armed = true; } });
+  await x.staged(); const view = page(); x.tabs.set(1, view);
+  const query = x.browser.tabs.query;
+  x.browser.tabs.query = async filter => {
+    const snapshot = await query(filter);
+    if (armed) {
+      armed = false;
+      await x.studio.control({ op: 'stop', prompt: ID }); await x.studio.control({ op: 'allow', prompt: ID });
+    }
+    return snapshot;
+  };
+  assert.equal(await x.studio.tick(), 'failed'); assert.equal(armed, false);
+  assert.equal(x.calls.includes('write'), route === '/studio/authorize'); assert.deepEqual(view.clicks, []);
+});
+
+test('recovery: Cancel while reconciling a saved lease is durable before reattach', async t => {
+  const x = await pending(t); await x.studio.tick();
+  x.detached.reset(); x.updated.reset(); x.debug.length = 0;
+  const detach = x.browser.debugger.detach;
+  x.browser.debugger.detach = async target => { x.detached.fire(target, 'canceled_by_user'); await detach(target); };
+  const studio = x.start(); await studio.tick();
+  assert.deepEqual(x.local.studioStopped, [ID]); assert.deepEqual(x.debug, ['detach 1']);
+  await studio.tick(); assert.deepEqual(x.debug, ['detach 1']);
+});
+
+for (const url of ['https://chatgpt.com/', 'unreadable']) test('recovery: never detach an uncertain target ' + url, async t => {
+  const x = await pending(t); await x.studio.tick(); x.debug.length = 0;
+  x.detached.reset(); x.updated.reset();
+  if (url === 'unreadable') x.browser.tabs.get = async () => { throw Error('tab unavailable'); };
+  else x.tabs.get(1)!.url = url;
+  await x.start().tick(); assert.deepEqual(x.debug, []);
+});
+
+test('release: retain the releasing record and never reuse an unconfirmed debugger', async t => {
+  const x = await pending(t); await x.studio.tick();
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  x.browser.debugger.detach = async () => { entered.resolve(); await resume.promise; throw Error('uncertain'); };
+  await x.studio.control({ op: 'stop', prompt: ID }); await entered.promise;
+  const during = structuredClone(x.session.studioWake); resume.resolve();
+  await x.studio.control({ op: 'allow', prompt: ID });
+  await new Promise(resolve => setImmediate(resolve));
+  await x.studio.tick();
+  assert.deepEqual(during, { tab: 1, prompt: ID, state: 'releasing' });
+  assert.deepEqual(x.session.studioWake, during);
+  assert.equal(x.debug.filter(s => s === 'attach 1').length, 1);
+});
+
+for (const action of ['write', 'clear']) for (const event of ['focus', 'input']) test('draft restored during ' + action + ' ' + event, async t => {
+  let view!: ReturnType<typeof page>;
+  const restore = () => {
+    if (event === 'focus') {
+      const focus = view.composer.focus;
+      view.composer.focus = () => { focus(); view.composer.value = 'restored draft'; };
+    } else view.doc.execCommand = () => { view.composer.value = 'restored draft'; return true; };
+  };
+  const x = await extension(t, { hold: at => {
+    if (action === 'clear' && at === '/studio/authorize') { restore(); x.local.studioStopped = [ID]; }
+  } });
+  await x.staged(); view = page(); x.tabs.set(1, view); if (action === 'write') restore();
+  // Exercise the native value setter fallback as a browser would (not an undefined global).
+  class TextArea { set value(text: string) { Object.assign(this, { value: text }); } }
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTextAreaElement');
+  Object.defineProperty(globalThis, 'HTMLTextAreaElement', { configurable: true, value: TextArea });
+  try { assert.equal(await x.studio.tick(), 'failed'); }
+  finally { if (descriptor) Object.defineProperty(globalThis, 'HTMLTextAreaElement', descriptor); else Reflect.deleteProperty(globalThis, 'HTMLTextAreaElement'); }
+  assert.deepEqual(view.clicks, []); assert.equal(view.composer.value, 'restored draft');
+});
+
+test('startup: persisted pause explains safe recovery and preserves the sent record', async t => {
+  const x = await pending(t);
+  x.watch.pause('uncertain delivery', 'uncertain');
+  const before = fs.readFileSync(x.watch.file, 'utf8'), logs: string[] = [];
+  const result: any = await studioMain(['watch', '--root', x.f.root, '--drive', ID, '--state-dir', path.dirname(x.f.directory),
+    '--port', String(49000 + Math.floor(Math.random() * 500))], {}, { runner: x.f.fake.runner, log: s => logs.push(s) });
+  assert.equal(result.exitCode, 2); assert.equal(fs.readFileSync(x.watch.file, 'utf8'), before);
+  const paused = logs.map(line => JSON.parse(line)).find(e => e.event === 'paused');
+  assert.equal(paused?.reason, 'uncertain delivery'); assert.match(paused.next, /check the chat/i);
+  assert.ok(paused.next.includes(x.watch.file)); assert.match(paused.next, /move .* aside/i); assert.match(paused.next, /nothing is resent/i);
+});
+
+for (const problem of ['no tab', 'duplicates', 'attach refused']) test('popup and one warning: ' + problem, async t => {
+  const x = await pending(t); x.local.studioAllowed = [];
+  if (problem === 'no tab') x.tabs.clear();
+  if (problem === 'duplicates') x.tabs.set(2, page());
+  if (problem === 'attach refused') x.browser.debugger.attach = async () => { throw Error('busy'); };
+  const logs = t.mock.method(console, 'warn', () => {});
+  await x.studio.tick(); await x.studio.tick();
+  const status = await x.studio.control({ op: 'status' }) as any;
+  assert.match(status.wakeIssue, problem === 'no tab' ? /open .*tab/i : problem === 'duplicates' ? /close .*tab/i : /debugger/i);
+  assert.equal(logs.mock.callCount(), 1); assert.ok(logs.mock.calls[0].arguments.join(' ').includes(status.wakeIssue));
+});
+
+test('popup explains a missing tab with only a token on cold start', async t => {
+  const x = await pending(t); x.local.studioAllowed = []; x.tabs.clear();
+  const log = t.mock.method(console, 'warn', () => {});
+  const studio = x.start();
+  for (let i = 0; i < 2; i++) assert.match((await studio.control({ op: 'status' }) as any).wakeIssue, /open .*tab/i);
+  assert.equal(log.mock.callCount(), 1);
+});
+
+test('help distinguishes manual Run, Drive write race and best-effort hidden-window wake', async () => {
+  const lines: string[] = []; await studioMain(['--help'], {}, { log: s => lines.push(s) });
+  assert.match(lines[0], /you press Run/i); assert.match(lines[0], /check-then-write/i); assert.match(lines[0], /do not type/i);
+  assert.match(lines[0], /extension .*continues/i); assert.match(lines[0], /hidden-window wake is best effort/i);
 });
 
 test('live: a slow answer is noted, not paused, and the watch carries on when Drive shows it', async t => {
