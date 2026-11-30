@@ -345,7 +345,8 @@ test('a claim from a different label is stale and leaves both jobs owned correct
 });
 
 test('the idempotency ledger bounds retained jobs while allowing existing retries', async t => {
-  const g = gateway(t); await awake(g);
+  // 128 jobs wait in line here and are finished one at a time: a 1-second job deadline failed on a busy Linux host.
+  const g = gateway(t, { timeoutMs: 60_000 }); await awake(g);
   let first;
   for (let batch = 0; batch < 2; batch++) {
     const results = Array.from({ length: 128 }, (_, index) => g.submit(request(), `key-${batch * 128 + index}`));
