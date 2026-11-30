@@ -301,6 +301,8 @@ Gemini can list, read windows of, search, and see `git status`/`diff` of one rep
    node src/cli.ts studio step --root /path/to/repo --drive <file-id>
    ```
 
+   The Drive update is a best-effort check-then-write, not an atomic write. Do not type in that chat while `studio step` runs.
+
 4. Reload the chat in AI Studio, check that the composer starts with `crossfeed-results task=…`, and press Run. Repeat steps 3 and 4 until Gemini answers with a `crossfeed-final` block.
 
 ### Let Crossfeed continue the chat
@@ -325,9 +327,9 @@ How it avoids doing the wrong thing:
 - **Once per message.** The extension acts on a chat only when exactly one tab shows it, and handles one message at a time. A message that was handed out, seen arriving in the chat, or staged by a manual `studio step` is never offered again, even after a restart or after you rewind or edit the chat. Results computed before this watcher started are not offered at all: it stops and asks you to check.
 - **Checked at the last moment.** Before writing, and again once Run is ready, the extension checks that you still allow the chat (revoking takes effect at once) and the watcher re-reads Drive to confirm the conversation is still the one the message answers, attachments included. Then the page itself is checked once more: same chat, one composer holding exactly the message, one Run button, nothing generating. A message sent from another tab in the last seconds before Run, and not yet saved by AI Studio, cannot be seen.
 - **Stops instead of guessing** (exit status 2; 3 at the turn limit). That covers a message that was taken but never reported, a tab that closed or reloaded, or an extension that restarted, mid-flight, a Run that did not start, and a conversation that moved on or was edited while a message was out. Before stopping, the extension clears anything it typed and did not submit. Check the chat, then start the watcher again.
-- **Works in a hidden window.** Chrome stops drawing a tab whose window is behind others or on another desktop, and a Gemini answer then stalls before AI Studio saves it. While an answer to a message it sent is pending, the extension asks Chrome to draw that one tab every few seconds (through Chrome's debugger, so Chrome shows its "started debugging this browser" bar meanwhile) and lets go once the answer is on Drive. A slow answer is noted as `slow` in the watcher's output; the watcher keeps waiting.
+- **Works in a hidden window.** Chrome can stop drawing a tab on another desktop, stalling Gemini's answer. While an answer to a message it sent is pending, the extension holds focus emulation on that tab and periodically nudges Chrome to draw it with a screenshot (not stored or sent). Chrome shows its debugging bar during this time. **Cancel** stops Crossfeed for that chat until you allow it again in the popup. The watcher logs `slow` after 15 minutes. If Drive has not confirmed delivery of the user message after 60 minutes (`--submit-timeout` in minutes), the watcher pauses without resending. Once delivery is confirmed, it can wait indefinitely for the answer.
 
-The watcher reads Drive only after AI Studio has been quiet for 15 seconds, because AI Studio saves in bursts after an answer.
+The watcher waits for 15 quiet seconds before acting on a saved request, because AI Studio saves in bursts. At the submission deadline it checks Drive once more for delivery.
 
 To check the extension in your own browser build without a Google account, `scripts/studio-browser-check.mjs` loads the built extension into Chromium against a stand-in AI Studio page and the real watcher (its ChatGPT side is pointed at a closed port, so it never pairs with your server). It needs `playwright-core` somewhere on disk (`PLAYWRIGHT_CORE_DIR`) and optionally a browser binary (`CHROMIUM`); it passes when Run is pressed exactly once and the watcher ends on the final answer. With `E2E_DRAFT="some text"`, it passes when your text stays untouched and nothing is pressed.
 

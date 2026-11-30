@@ -22,10 +22,11 @@ export const studioHelp = `Crossfeed Chat · AI Studio bridge (phase 1: read-onl
         block, run its read-only operations on REPO and stage the real results in the
         conversation's composer (pendingInputs). Then reopen the chat in AI Studio, check the
         composer and press Run. Never runs a request twice and never overwrites your own draft.
-  studio watch --root REPO --drive FILE_ID [--task ID] [--port 4329] [--interval 5] [--max-turns 40] [--out FILE]
+  studio watch --root REPO --drive FILE_ID [--task ID] [--port 4329] [--interval 5] [--max-turns 40] [--submit-timeout 60] [--out FILE]
         Keep the conversation going until Gemini's crossfeed-final answer: each finished request
         is run, and the Crossfeed Chat extension types the results into the chat's empty composer
-        and presses Run once. Never writes Drive. Pauses (exit 2) instead of guessing when anything is uncertain.
+        and presses Run once. Never writes Drive. --submit-timeout limits the minutes to confirm delivery.
+        Pauses (exit 2) instead of guessing when anything is uncertain.
   studio token
         Print the token for the Crossfeed Chat extension's popup (not needed when it is paired with the local server).
   All Drive commands accept --gws-config DIR to use a separate gws sign-in (the AI Studio account).`;
@@ -35,7 +36,7 @@ export async function studioMain(argv: string[], env: Record<string, string | un
   const { values: flags, positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: {
     root: { type: 'string' }, task: { type: 'string' }, file: { type: 'string' }, drive: { type: 'string' }, name: { type: 'string' },
     'dry-run': { type: 'boolean' }, print: { type: 'boolean' }, 'state-dir': { type: 'string' }, help: { type: 'boolean' },
-    'gws-config': { type: 'string' }, port: { type: 'string' }, interval: { type: 'string' }, 'max-turns': { type: 'string' }, out: { type: 'string' },
+    'gws-config': { type: 'string' }, port: { type: 'string' }, interval: { type: 'string' }, 'max-turns': { type: 'string' }, 'submit-timeout': { type: 'string' }, out: { type: 'string' },
   } });
   const [command] = positionals;
   if (flags.help || !command) { io.log(studioHelp); return; }
@@ -111,10 +112,12 @@ export async function studioMain(argv: string[], env: Record<string, string | un
   } finally { await bench?.close(); unlock(); }
 }
 
-interface WatchFlags { root?: string; drive?: string; task?: string; port?: string; interval?: string; 'max-turns'?: string; out?: string }
+interface WatchFlags { root?: string; drive?: string; task?: string; port?: string; interval?: string; 'max-turns'?: string; 'submit-timeout'?: string; out?: string }
 async function watchMain(flags: WatchFlags, directory: string, runner: Runner, io: StudioIO) {
   check(flags.root && flags.drive, 'Use studio watch --root REPO --drive FILE_ID');
   const port = Number(flags.port ?? 4329), interval = Number(flags.interval ?? 5), maxTurns = Number(flags['max-turns'] ?? 40);
+  const submitMinutes = Number(flags['submit-timeout'] ?? 60);
+  check(Number.isSafeInteger(submitMinutes * 60_000) && submitMinutes > 0, '--submit-timeout must be a positive number of minutes');
   check(Number.isInteger(port) && port > 1024 && port < 65536, 'Invalid --port');
   check(Number.isFinite(interval) && interval >= 1 && interval <= 300, '--interval is 1 to 300 seconds');
   check(Number.isInteger(maxTurns) && maxTurns >= 1 && maxTurns <= 500, '--max-turns is 1 to 500');
@@ -123,7 +126,7 @@ async function watchMain(flags: WatchFlags, directory: string, runner: Runner, i
   let watch: StudioWatch | undefined, server: Awaited<ReturnType<typeof serveWatch>> | undefined;
   try {
   const sleep = io.sleep ?? (ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); io.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); }));
-  watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns,
+  watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns, submitHardLimitMs: submitMinutes * 60_000,
     log: event => io.log(JSON.stringify(event)) });
   // A Crossfeed Chat extension paired with the local server in the same state folder needs no token: it sends the SHA-256 of its pairing
   // secret, never the secret. Pairings are re-read on each request, so a revoke applies at once.

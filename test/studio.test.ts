@@ -10,6 +10,14 @@ import { studioMain } from '../src/studio-cli.ts';
 import { main } from '../src/cli.ts';
 import { Workbench, lineWindow } from '../src/workbench.ts';
 
+test('Studio usage explains the manual write race and how to stop hidden-tab wake', () => {
+  const usage = fs.readFileSync(new URL('../docs/usage.md', import.meta.url), 'utf8');
+  const manual = usage.split('### Let Crossfeed continue the chat')[0].slice(-2000);
+  assert.ok(/best-effort check-then-write/i.test(manual) && /do not type|don.t type/i.test(manual));
+  const hidden = usage.split('**Works in a hidden window.**')[1]?.split('\n')[0] ?? '';
+  assert.ok(/focus emulation/i.test(hidden) && /Cancel/.test(hidden));
+});
+
 const TASK = 'cf-Test1234';
 const fakeKey = 'sk-' + 'A'.repeat(40);
 function fixture(t: import('node:test').TestContext) {

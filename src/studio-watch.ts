@@ -18,11 +18,11 @@ export interface Continuation {
   id: string; prompt: string; request: string; sha256: string; bytes: number; message: string; header: string;
   /** The conversation this message answers: how many turns it had and a digest of them. */
   count: number; identity: string; verified_at?: number;
-  state: 'ready' | 'claimed' | 'authorized' | 'submitted' | 'failed' | 'uncertain'; created_at: number; claimed_at?: number; reported_at?: number; detail?: string;
+  state: 'ready' | 'claimed' | 'authorized' | 'submitted' | 'failed' | 'uncertain'; created_at: number; claimed_at?: number; reported_at?: number; slow?: boolean; detail?: string;
 }
 export interface WatchOptions {
   root: string; drive: DriveSource; directory: string; task?: string; maxTurns?: number;
-  claimTimeoutMs?: number; submitTimeoutMs?: number; settleMs?: number; now?: () => number; log?: (event: Record<string, unknown>) => void;
+  claimTimeoutMs?: number; submitTimeoutMs?: number; submitHardLimitMs?: number; settleMs?: number; now?: () => number; log?: (event: Record<string, unknown>) => void;
 }
 export type TickResult = 'waiting' | 'final' | 'paused' | 'limit';
 // AI Studio may trim trailing whitespace when it saves a submitted message; nothing else counts as the same text.
@@ -31,6 +31,8 @@ const sha = (text: string) => createHash('sha256').update(Buffer.from(text, 'utf
 // Thoughts are already left out by parsePrompt, so re-saving or re-thinking an answer does not change it.
 // Freshness only: is Drive still showing the conversation an offer answers? Never-twice is keyed by the message itself (`sent`).
 const digest = (prompt: StudioPrompt, count = prompt.turns.length) => sha(JSON.stringify(prompt.turns.slice(0, count).map(turn => [turn.role, turn.text, turn.finishReason ?? null, turn.media ?? null])));
+// A receipt, not a continuation: the delivered user turn is part of the pinned history.
+interface Answering { request: string; count: number; identity: string; since: number; slow?: boolean }
 const SCHEMA = 2;
 
 export function extensionToken(directory: string) {
@@ -45,17 +47,17 @@ export function extensionToken(directory: string) {
 
 export class StudioWatch {
   declare options: Required<Omit<WatchOptions, 'task'>> & { task?: string }; declare ledger: StudioLedger; declare file: string;
-  declare current: Continuation | null; declare lastVersion: string | null; declare turns: number; declare paused: string | null;
+  declare answering: Answering | null; declare current: Continuation | null; declare lastVersion: string | null; declare turns: number; declare paused: string | null;
   declare final: string | null; declare bench: Workbench | null; declare lastNote: string;
   /** Digests of every message handed to the extension, seen delivered, or staged by hand: none is ever offered again. */
   declare sent: string[];
   /** Digests of messages this watcher prepared and offered but nobody took yet: the only results it may offer again. */
   declare prepared: string[];
   constructor(options: WatchOptions) {
-    this.options = { maxTurns: 40, claimTimeoutMs: 3 * 60_000, submitTimeoutMs: 15 * 60_000, settleMs: 15_000, now: Date.now, log: () => {}, ...options };
+    this.options = { maxTurns: 40, claimTimeoutMs: 3 * 60_000, submitTimeoutMs: 15 * 60_000, submitHardLimitMs: 60 * 60_000, settleMs: 15_000, now: Date.now, log: () => {}, ...options };
     this.ledger = new StudioLedger(options.directory);
     this.file = path.join(options.directory, `watch-${options.drive.id}.json`);
-    this.current = null; this.lastVersion = null; this.turns = 0; this.paused = null; this.final = null; this.bench = null; this.lastNote = ''; this.sent = []; this.prepared = [];
+    this.current = null; this.answering = null; this.lastVersion = null; this.turns = 0; this.paused = null; this.final = null; this.bench = null; this.lastNote = ''; this.sent = []; this.prepared = [];
     try {
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (object(saved)) {
@@ -68,6 +70,7 @@ export class StudioWatch {
         // A hand-out that was never reported may or may not have been submitted: never offer it again.
         if (current && (current.state === 'claimed' || current.state === 'authorized')) { current.state = 'uncertain'; current.detail = 'the watcher stopped while the extension held this continuation'; }
         this.current = current;
+        if (!current && saved.schema === SCHEMA) this.answering = (saved.answering ?? null) as Answering | null;
         if (current && (current.state === 'failed' || current.state === 'uncertain')) this.paused = current.detail ?? current.state;
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Fault(500, 'studio_watch', 'Watch state is unreadable; move it aside to start over'); }
@@ -77,7 +80,7 @@ export class StudioWatch {
   }
   save() {
     const temporary = `${this.file}.${process.pid}.tmp`;
-    try { fs.writeFileSync(temporary, JSON.stringify({ schema: SCHEMA, turns: this.turns, current: this.current, sent: this.sent, prepared: this.prepared }), { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, this.file); }
+    try { fs.writeFileSync(temporary, JSON.stringify({ schema: SCHEMA, turns: this.turns, current: this.current, answering: this.answering, sent: this.sent, prepared: this.prepared }), { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, this.file); }
     finally { fs.rmSync(temporary, { force: true }); }
   }
   note(event: Record<string, unknown>) {
@@ -98,22 +101,38 @@ export class StudioWatch {
     const current = this.current;
     const held = current && (current.state === 'claimed' || current.state === 'authorized');
     if (held && now() - current.claimed_at! > this.options.claimTimeoutMs) { this.pause('the extension claimed the message but never reported; check the chat before restarting'); return 'paused'; }
-    // Nothing is held once a message is submitted, so a slow answer is only noted, and the watch carries on when Drive shows it.
-    if (current?.state === 'submitted' && now() - current.reported_at! > this.options.submitTimeoutMs) this.note({ event: 'slow', request: current.request, detail: 'submitted, and Drive does not show the answer yet; keep the chat tab open' });
+    // Check for a delivery before timing it out, including on the first poll after a restart.
+    const waiting = (): TickResult => {
+      const pending = this.current?.state === 'submitted' ? this.current : this.answering;
+      if (!pending) return 'waiting';
+      const elapsed = now() - ('since' in pending ? pending.since : pending.reported_at!);
+      if (!pending.slow && elapsed >= this.options.submitTimeoutMs) {
+        pending.slow = true; this.save();
+        this.note({ event: 'slow', request: pending.request, detail: 'since' in pending ? 'message delivered; still waiting for the finished answer' : 'Run was pressed but delivery is not confirmed on Drive' });
+      }
+      if (!('since' in pending) && elapsed >= this.options.submitHardLimitMs) {
+        this.pause('Run was pressed but delivery was not confirmed on Drive by the submission deadline; check the chat before restarting');
+        return 'paused';
+      }
+      return 'waiting';
+    };
     const meta = drive.meta();
     const key = changeKey(meta);
-    if (key === this.lastVersion) return 'waiting';
+    const deadline = current?.state === 'submitted' && now() - current.reported_at! >= this.options.submitHardLimitMs;
+    if (!deadline && key === this.lastVersion) return waiting();
     // AI Studio saves in bursts right after an answer; read only once it has been quiet for a while.
     const age = now() - Date.parse(meta.modifiedTime);
-    if (age < this.options.settleMs) return 'waiting';
+    const settling = age < this.options.settleMs;
+    if (settling && !deadline) return waiting();
     const prompt = parsePrompt(drive.download());
     if (current) {
       const kept = prompt.turns.length >= current.count && digest(prompt, current.count) === current.identity;
       const after = kept ? prompt.turns.slice(current.count) : [];
-      if (kept && after.length === 0) { this.lastVersion = key; return 'waiting'; }
+      if (kept && after.length === 0) { this.lastVersion = key; return waiting(); }
       if (kept && after[0].role === 'user' && same(after[0].text, current.message)) {
         // Delivered, by the extension or by hand: this message is never offered again.
         this.mark(current.sha256);
+        if (current.state !== 'ready') this.answering = { request: current.request, count: current.count + 1, identity: digest(prompt, current.count + 1), since: now() };
         this.note({ event: 'delivered', request: current.request });
         this.current = null; this.save();
       } else if (current.state === 'ready') {
@@ -124,6 +143,19 @@ export class StudioWatch {
         this.pause(kept ? 'the conversation moved on while the extension held a message; check the chat' : 'the conversation was edited while the extension held a message; check the chat');
         return 'paused';
       }
+    }
+    // At the deadline even an unsettled save can confirm delivery, but never run a request from it.
+    if (settling) return waiting();
+    if (this.answering) {
+      const { count, identity } = this.answering;
+      const reply = prompt.turns.slice(count);
+      // Thoughts and partial model saves are not delivery of the answer. An edit or another user turn ends the wait.
+      if (digest(prompt, count) === identity && reply.every(turn => turn.role === 'model' && (!turn.finishReason || turn.finishReason === 'FINISH_REASON_UNSPECIFIED'))) {
+        this.lastVersion = key;
+        this.note({ event: reply.length ? 'unfinished' : 'awaiting_model' });
+        return waiting();
+      }
+      this.answering = null; this.save();
     }
     const plan = await planStep(prompt, `drive:${drive.id}`, this.ledger, () => this.workbench(), { task: this.options.task, limits: DEFAULT_LIMITS });
     if (plan.state === 'final') { this.final = plan.final ?? ''; this.note({ event: 'final', task: plan.task }); return 'final'; }
@@ -151,7 +183,7 @@ export class StudioWatch {
   /** What the extension sees and does. Every call is authenticated by the caller. */
   next() {
     const current = this.current;
-    return { prompt: this.options.drive.id, state: this.final !== null ? 'final' : this.paused ? 'paused' : current?.state ?? 'idle', paused: this.paused,
+    return { prompt: this.options.drive.id, state: this.final !== null ? 'final' : this.paused ? 'paused' : current?.state ?? (this.answering ? 'answering' : 'idle'), paused: this.paused,
       continuation: current?.state === 'ready' ? { id: current.id, prompt: current.prompt, request: current.request, sha256: current.sha256, bytes: current.bytes, header: current.header } : null };
   }
   claim(id: unknown) {

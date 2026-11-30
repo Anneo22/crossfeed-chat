@@ -5,7 +5,7 @@
 // permits from the watcher (before writing, and once Run is ready), presses Run once and reports.
 // Anything unexpected is reported as failed, which pauses the watcher.
 
-export interface StudioTab { id?: number; url?: string }
+export interface StudioTab { id?: number; url?: string; pendingUrl?: string }
 export interface StudioArea {
   get(keys: string[]): Promise<Record<string, unknown>>;
   set(values: Record<string, unknown>): Promise<unknown>;
@@ -13,9 +13,11 @@ export interface StudioArea {
 }
 export interface StudioBrowser {
   storage: { local: StudioArea; session: StudioArea };
-  tabs: { query(filter: { url: string }): Promise<StudioTab[]>; get(id: number): Promise<StudioTab> };
+  tabs: { query(filter: { url: string }): Promise<StudioTab[]>; get(id: number): Promise<StudioTab>;
+    onUpdated?: { addListener(listener: (id: number, change: { url?: string; status?: string }) => void): void } };
   scripting: { executeScript(options: { target: { tabId: number; documentIds?: string[] }; func: (...args: any[]) => unknown; args: unknown[] }): Promise<{ result?: unknown; documentId?: string }[]> };
   debugger?: {
+    onDetach?: { addListener(listener: (source: { tabId?: number }, reason: string) => void): void };
     attach(target: { tabId: number }, version: string): Promise<unknown>;
     detach(target: { tabId: number }): Promise<unknown>;
     sendCommand(target: { tabId: number }, method: string, params: Record<string, unknown>): Promise<unknown>;
@@ -102,7 +104,16 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       allowed: Array.isArray(stored.studioAllowed) ? stored.studioAllowed.filter((id): id is string => typeof id === 'string') : [] };
   };
   const pairingProof = async (key: string) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const allowed = async (prompt: string) => (await local()).allowed.includes(prompt);
+  // Stop invalidates the in-flight pass immediately, before its queued allowlist write.
+  const stopping = new Map<string, symbol>();
+  const allowed = async (prompt: string) => (await local()).allowed.includes(prompt) && !stopping.has(prompt);
+  const chatTabs = async (prompt: string) => (await browser.tabs.query({ url: 'https://aistudio.google.com/*' }))
+    .filter(tab => tab.id !== undefined && promptOf(tab.url) === prompt);
+  const sameTab = (tab: StudioTab, prompt: string) => promptOf(tab.url) === prompt && (!tab.pendingUrl || promptOf(tab.pendingUrl) === prompt);
+  const unique = async (tab: number, prompt: string) => {
+    const tabs = await chatTabs(prompt);
+    return tabs.length === 1 && tabs[0].id === tab && sameTab(await browser.tabs.get(tab), prompt);
+  };
   // `at` pins a message's calls to the watcher that handed it out, address and credential together, whatever changes meanwhile.
   async function watcher(route: string, body?: Record<string, unknown>, at?: Endpoint) {
     const current = await local();
@@ -157,6 +168,7 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       await browser.storage.session.set({ studioInflight: { ...inflight, phase: 'permitted' } });
       const permit = await watcher('/studio/authorize', { id: offer.id }, at);
       if (!permit.ok) return fail('no permit to press Run');
+      if (!await unique(tab, offer.prompt).catch(() => false)) return fail('the chat is no longer shown in exactly one tab');
       if (!(await allowed(offer.prompt))) return fail('the chat is no longer allowed');
       const pressed = await page(tab, documentId, 'press', offer.prompt, message, mark);
       if (!pressed.ok) return fail('the page changed right before Run');
@@ -177,6 +189,7 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     if (running) return 'running';
     running = true;
     try {
+      await recovered;
       // A message still held when a pass starts was left by an extension that stopped mid-flight.
       const { studioInflight } = await browser.storage.session.get(['studioInflight']) as { studioInflight?: Inflight & { pending?: { outcome: 'submitted' | 'failed'; detail?: string } } };
       if (studioInflight) {
@@ -192,11 +205,11 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       const at: Endpoint = { url, secret };
       const next = await watcher('/studio/next', {}, at);
       if (!next.ok) { await keepAwake(undefined); return next.status === 401 ? 'unauthorized' : 'unreachable'; }
-      await keepAwake(next.body);
+      if (!await keepAwake(next.body)) return 'wake_unavailable';
       const offer: Offer | null = next.body?.continuation ?? null;
       if (!offer || typeof offer.id !== 'string' || typeof offer.prompt !== 'string' || typeof offer.sha256 !== 'string') return 'idle';
       if (!(await allowed(offer.prompt))) return 'not_allowed';
-      const tabs = (await browser.tabs.query({ url: 'https://aistudio.google.com/*' })).filter(tab => tab.id !== undefined && promptOf(tab.url) === offer.prompt);
+      const tabs = await chatTabs(offer.prompt);
       // Two tabs of one chat: one may hold your typing, so neither is used.
       if (tabs.length !== 1) return tabs.length ? 'several_tabs' : 'no_tab';
       const tab = tabs[0].id!;
@@ -209,34 +222,98 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     } finally { running = false; }
   }
 
-  /**
-   * While Gemini answers a message this extension sent, Chrome must keep drawing that chat's tab: in a window on another
-   * desktop Space or behind others, Chrome stops drawing it, the answer stalls and AI Studio saves nothing to Drive
-   * (seen live on 30 Nov 2026: both stalled answers finished within seconds of a screenshot of the tab). Each pass asks
-   * Chrome for one small frame of that tab; once the answer is on Drive and the watcher moves on, the tab is let go.
-   */
-  let awake: number | null = null;
-  async function keepAwake(body: { state?: unknown; prompt?: unknown } | undefined) {
-    const tools = browser.debugger;
-    if (!tools) return;
-    let tab: number | null = null;
-    if (body?.state === 'submitted' && typeof body.prompt === 'string' && await allowed(body.prompt)) {
-      const tabs = (await browser.tabs.query({ url: 'https://aistudio.google.com/*' })).filter(item => item.id !== undefined && promptOf(item.url) === body.prompt);
-      if (tabs.length === 1) tab = tabs[0].id!;
+  // Keep focus emulation enabled while the answer is pending. One guarded frame per pass also
+  // nudges occluded windows on macOS. The image is discarded, never stored or sent.
+  interface Lease { tab: number; prompt: string; owned: boolean; focused: boolean; detached?: string }
+  const debug = browser.debugger, session = browser.storage.session;
+  let wake: Lease | null = null, wakeIssue = '', retiring: Promise<unknown> = Promise.resolve();
+  async function bounded<T>(call: Promise<T>) {
+    let timer: ReturnType<typeof setTimeout>;
+    try { return await Promise.race([call, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error('debugger timeout')), 5000); })]); }
+    finally { clearTimeout(timer!); }
+  }
+  // Forget synchronously: a pending pass may wake up after Stop, navigation or Cancel.
+  function release(lease: Lease | null, detached = false) {
+    if (!lease) return retiring;
+    if (wake === lease) wake = null;
+    if (lease.owned) {
+      lease.owned = false;
+      retiring = Promise.all([detached ? undefined : bounded(debug!.detach({ tabId: lease.tab })).catch(() => {}), session.remove('studioWake')]);
     }
-    if (awake !== null && awake !== tab) { try { await tools.detach({ tabId: awake }); } catch { /* already gone */ } awake = null; }
-    if (tab === null) return;
+    return retiring;
+  }
+
+  // A detach can itself wake a suspended worker. Match it against the recorded lease before recovery.
+  const attaching = new Map<number, Lease>();
+  let startupDetaches: Map<number, string> | null = new Map();
+  debug?.onDetach?.addListener(({ tabId }, reason) => {
+    if (tabId === undefined) return;
+    startupDetaches?.set(tabId, reason);
+    if (wake?.tab !== tabId || !wake.owned) {
+      const pending = attaching.get(tabId);
+      if (pending) pending.detached = reason; // Not ours unless attach subsequently succeeds.
+      return;
+    }
+    const lease = wake;
+    void release(lease, true);
+    if (reason === 'canceled_by_user') void control({ op: 'stop', prompt: lease.prompt });
+  });
+  const recovered = debug ? session.get(['studioWake']).then(async ({ studioWake }) => {
+    const saved = studioWake as Lease | undefined;
+    const reason = saved && startupDetaches?.get(saved.tab);
+    startupDetaches = null;
+    if (!saved || !Number.isInteger(saved.tab) || typeof saved.prompt !== 'string') return;
+    await release({ ...saved, owned: true }, !!reason);
+    if (reason === 'canceled_by_user') await control({ op: 'stop', prompt: saved.prompt });
+  }) : Promise.resolve();
+  browser.tabs?.onUpdated?.addListener((tab, change) => {
+    if (wake?.tab === tab && (change.status === 'loading' || change.url !== undefined && promptOf(change.url) !== wake.prompt)) void release(wake);
+  });
+
+  async function keepAwake(body: { state?: unknown; prompt?: unknown } | undefined) {
+    wakeIssue = '';
+    if (!debug) return true;
+    let lease = wake;
     try {
-      if (awake === null) {
-        // After a restart of the background the tab may still be held from before: let it go and take it again.
-        try { await tools.attach({ tabId: tab }, '1.3'); } catch { await tools.detach({ tabId: tab }).catch(() => {}); await tools.attach({ tabId: tab }, '1.3'); }
-        awake = tab;
-        await tools.sendCommand({ tabId: tab }, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+      const prompt = body?.prompt;
+      const tabs = typeof prompt === 'string' && (body?.state === 'submitted' || body?.state === 'answering') && await allowed(prompt) ? await chatTabs(prompt) : [];
+      const tab = tabs.length === 1 ? tabs[0].id : undefined;
+      if (lease && (lease.tab !== tab || lease.prompt !== prompt)) await release(lease);
+      if (tab === undefined || typeof prompt !== 'string') return true;
+      await retiring;
+      lease = wake ??= { tab, prompt, owned: false, focused: false };
+      const valid = async () => await allowed(prompt) && await unique(tab, prompt) && wake === lease;
+      const target = { tabId: tab };
+      if (!lease.owned) {
+        if (!await valid()) { await release(lease); return true; }
+        if (attaching.has(tab)) throw Error('attachment pending');
+        attaching.set(tab, lease);
+        const candidate = lease;
+        // An attach may finish after revocation or timeout. Only a confirmed success owns a debugger;
+        // release that late attachment without issuing any page commands or retrying a failed attach.
+        await bounded(debug.attach(target, '1.3').then(async () => {
+          if (candidate.detached) {
+            await release(candidate, true);
+            if (candidate.detached === 'canceled_by_user') await control({ op: 'stop', prompt });
+            return;
+          }
+          if (wake !== candidate) { await bounded(debug.detach(target)).catch(() => {}); return; }
+          candidate.owned = true;
+          await session.set({ studioWake: { tab, prompt } });
+        }).finally(() => attaching.delete(tab)));
       }
-      await tools.sendCommand({ tabId: tab }, 'Page.captureScreenshot', { format: 'jpeg', quality: 1 });
+      if (!lease.focused) {
+        if (!await valid()) { await release(lease); return true; }
+        await bounded(debug.sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
+        lease.focused = true;
+      }
+      if (!await valid()) { await release(lease); return true; }
+      await bounded(debug.sendCommand(target, 'Page.captureScreenshot', { format: 'jpeg', quality: 1 }));
+      return true;
     } catch {
-      // Another tool holds the tab, or it closed: nothing else to do; the watcher's own time limit still applies.
-      if (awake !== null) { await tools.detach({ tabId: awake }).catch(() => {}); awake = null; }
+      await release(lease);
+      wakeIssue = 'Could not keep the tab awake: the debugger may be busy or unavailable.';
+      return false;
     }
   }
 
@@ -254,7 +331,15 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
   function control(message: { op?: string; prompt?: string; token?: string; port?: string }): Promise<unknown> {
     // Reads (status, the allow state, the port) never wait in line, so Stop is never held up by a slow watcher.
     if (message.op === 'status' || message.op === 'allowed' || (message.op === 'port' && message.port === undefined)) return read(message);
-    const run = queue.then(() => change(message), () => change(message));
+    const prompt = message.op === 'stop' && message.prompt;
+    const mark = Symbol();
+    if (prompt) {
+      stopping.set(prompt, mark);
+      if (wake?.prompt === prompt) void release(wake);
+    }
+    const run = queue.then(() => change(message)).finally(() => {
+      if (prompt && stopping.get(prompt) === mark) stopping.delete(prompt);
+    });
     queue = run.catch(() => {});
     return run;
   }
@@ -279,7 +364,7 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
     // Nothing is sent to a watcher before you allow a chat or save its token.
     const { studioToken } = await browser.storage.local.get(['studioToken']);
     if (message.op === 'status' && !list.length && !studioToken) return { ok: false, status: 0, body: { error: 'nothing_allowed' } };
-    if (message.op === 'status') { const next = await watcher('/studio/next', {}); return { ok: next.ok, status: next.status, body: next.body }; }
+    if (message.op === 'status') { const next = await watcher('/studio/next', {}); return { ok: next.ok, status: next.status, body: next.body, wakeIssue }; }
     return { error: 'unknown' };
   }
   return { tick, loop, control };

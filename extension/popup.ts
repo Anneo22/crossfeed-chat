@@ -30,7 +30,7 @@ number.addEventListener('input', () => number.setCustomValidity(''));
 async function refresh() {
 const next = await studio({ op: 'status' });
 const body = next?.body;
-watcher.textContent = next?.ok ? `Watcher: ${body.state}${body.paused ? ` (${body.paused})` : ''}${prompt && body.prompt && body.prompt !== prompt ? '; it watches another chat' : ''}`
+watcher.textContent = next?.ok ? `Watcher: ${body.state}${body.paused ? ` (${body.paused})` : ''}${prompt && body.prompt && body.prompt !== prompt ? '; it watches another chat' : ''}${next.wakeIssue ? `; ${next.wakeIssue}` : ''}`
   : next?.body?.error === 'nothing_allowed' ? 'Allow a chat to connect to the watcher.'
   : next?.status === 401 ? 'The watcher does not recognise this extension: pair it with the local server, or paste the watcher token below.'
   : 'No watcher running. Start crossfeed-chat studio watch for this chat.';

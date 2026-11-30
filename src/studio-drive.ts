@@ -7,10 +7,7 @@ import { check, Fault, object, privateDirectory } from './security.ts';
 
 export const PROMPT_MIME = 'application/vnd.google-makersuite.prompt';
 export interface DriveMeta { id: string; name: string; mimeType: string; version: string; modifiedTime: string; size?: string; md5Checksum?: string; headRevisionId?: string }
-/**
- * What tells one saved state of the file from another. Drive's `version` alone is not enough: AI Studio's own saves were
- * seen to leave it unchanged (30 Nov 2026, version 4 before and after two new turns), so the time, revision and checksum count too.
- */
+// Defensively include other Drive metadata so a changed save need not rely on the version number alone.
 export const changeKey = (meta: DriveMeta) => [meta.version, meta.modifiedTime, meta.headRevisionId ?? '', meta.md5Checksum ?? '', meta.size ?? ''].join('|');
 export type Runner = (args: string[], cwd?: string) => { status: number | null; stdout: string };
 // gws reads --upload and writes --output only inside its working directory, so file transfers run in the scratch folder.
@@ -49,7 +46,7 @@ export class DriveSource {
     check(fs.existsSync(target), 'gws did not save the downloaded conversation', 502, 'studio_drive');
     try { return fs.readFileSync(target, 'utf8'); } finally { fs.rmSync(target, { force: true }); }
   }
-  /** Uploads only if Drive still holds what was read (same change key and, when given, the same content), then reads it back to prove it landed. */
+  /** Best-effort check-then-write, not a conditional Drive update. Read back to check what landed. */
   upload(expected: string, next: string, before?: string) {
     const now = this.meta();
     const conflict = 'AI Studio saved the conversation while Crossfeed worked; nothing was written. Run the step again';

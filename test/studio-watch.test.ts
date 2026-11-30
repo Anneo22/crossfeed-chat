@@ -24,7 +24,7 @@ function fakeDrive(base: string) {
     if (args[2] === 'update') { state.data = JSON.parse(fs.readFileSync(path.join(cwd!, args[args.indexOf('--upload') + 1]), 'utf8')); state.version++; state.updates++; return { status: 0, stdout: '{}' }; }
     return { status: 1, stdout: '' };
   };
-  // `frozen`: AI Studio's saves as seen live, where Drive's version number stayed the same and only the time moved.
+  // Exercise the defensive change key with a timestamp-only change.
   const save = (mutate: (data: any) => void) => { mutate(state.data); if (state.frozen) state.modified = (state.modified || 1) + 1; else state.version++; };
   const say = (role: 'user' | 'model', text: string) => save(data => data.chunkedPrompt.chunks.push(role === 'model' ? { text, role, finishReason: 'STOP' } : { text, role }));
   return { state, drive: new DriveSource(ID, path.join(base, 'drive'), runner), runner, save, say };
@@ -211,7 +211,7 @@ test('studio watch runs to the final answer through the CLI and stops cleanly', 
   f.fake.say('user', 'Go'); f.fake.say('model', block('Nothing to read.', 'crossfeed-final'));
   const logs: string[] = [];
   await studioMain(['instructions', '--root', f.root, '--task', TASK, '--state-dir', path.dirname(f.directory)], {}, { log: () => {} });
-  const result: any = await studioMain(['watch', '--root', f.root, '--drive', ID, '--task', TASK, '--state-dir', path.dirname(f.directory), '--port', String(45000 + Math.floor(Math.random() * 1000)), '--out', path.join(f.base, 'final.txt')], {},
+  const result: any = await studioMain(['watch', '--root', f.root, '--drive', ID, '--task', TASK, '--state-dir', path.dirname(f.directory), '--port', String(45000 + Math.floor(Math.random() * 1000)), '--submit-timeout', '30', '--out', path.join(f.base, 'final.txt')], {},
     { log: message => logs.push(message), runner: f.fake.runner, sleep: async () => {} });
   assert.equal(result.state, 'final'); assert.equal(result.exitCode, 0); assert.equal(fs.readFileSync(path.join(f.base, 'final.txt'), 'utf8'), 'Nothing to read.\n');
   assert.equal(fs.existsSync(path.join(f.directory, 'studio.lock')), false);
@@ -423,14 +423,20 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
   const tabs = new Map<number, ReturnType<typeof page>>();
   const calls: string[] = [];
   const debug: string[] = [];
+  const event = <T extends unknown[]>() => {
+    const listeners: ((...args: T) => void)[] = [];
+    return { addListener: (listener: (...args: T) => void) => listeners.push(listener), fire: (...args: T) => listeners.forEach(listener => listener(...args)) };
+  };
+  const detached = event<[{ tabId: number }, string]>(), updated = event<[number, { url: string }]>();
   const browser = {
     debugger: {
+      onDetach: detached,
       attach: async (target: { tabId: number }) => { debug.push(`attach ${target.tabId}`); },
       detach: async (target: { tabId: number }) => { debug.push(`detach ${target.tabId}`); },
-      sendCommand: async (target: { tabId: number }, method: string) => { debug.push(`${method} ${target.tabId}`); },
+      sendCommand: async (target: { tabId: number }, method: string, params: Record<string, unknown>) => { if (method === 'Emulation.setFocusEmulationEnabled') assert.deepEqual(params, { enabled: true }); debug.push(`${method} ${target.tabId}`); },
     },
     storage: { local: area(local), session: area(session) },
-    tabs: { query: async () => [...tabs].map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
+    tabs: { onUpdated: updated, query: async () => [...tabs].map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
     scripting: { executeScript: async ({ target, func, args }: any) => {
       const view = tabs.get(target.tabId);
       calls.push(args[0]);
@@ -443,13 +449,14 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
   };
   const fetcher = async (url: string, init: any) => { await options.hold?.(new URL(url).pathname); return fetch(url, init) as any; };
   // The loop's 3-second rest never ends here, so a loop started by `allow` makes one pass and stops.
-  const studio = makeStudio(browser as any, fetcher, ms => ms === 3000 ? new Promise(() => {}) : Promise.resolve());
+  const start = () => makeStudio(browser as any, fetcher, ms => ms === 3000 ? new Promise(() => {}) : Promise.resolve());
+  const studio = start();
   const staged = async () => {
     f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
     await watch.tick();
     return watch.current!.message;
   };
-  return { f, watch, local, session, tabs, calls, studio, staged, debug };
+  return { f, watch, local, session, tabs, calls, studio, staged, debug, browser, detached, updated, start };
 }
 
 test('the extension writes into the one empty composer and presses Run exactly once', async t => {
@@ -668,14 +675,14 @@ test('live: while Gemini answers, the extension keeps the chat tab drawing, and 
   assert.deepEqual(x.debug, []);
   // The answer is pending: each pass asks Chrome for one frame of that tab, attaching only once.
   await x.studio.tick(); await x.studio.tick();
-  assert.deepEqual(x.debug, ['attach 1', 'Page.setWebLifecycleState 1', 'Page.captureScreenshot 1', 'Page.captureScreenshot 1']);
+  assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.captureScreenshot 1', 'Page.captureScreenshot 1']);
   // Stopping the chat lets the tab go at once.
   x.local.studioAllowed = [];
   await x.studio.tick();
   assert.equal(x.debug.at(-1), 'detach 1');
   x.local.studioAllowed = [ID]; x.debug.length = 0;
   await x.studio.tick();
-  assert.deepEqual(x.debug, ['attach 1', 'Page.setWebLifecycleState 1', 'Page.captureScreenshot 1']);
+  assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.captureScreenshot 1']);
   // Drive shows the message and the next request: the watcher moves on, and the tab is let go.
   x.f.fake.save(userTurn(message));
   x.f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list', path: '.' }] }));
@@ -683,6 +690,123 @@ test('live: while Gemini answers, the extension keeps the chat tab drawing, and 
   assert.equal(x.watch.next().state, 'ready');
   await x.studio.tick();
   assert.equal(x.debug.includes('detach 1'), true);
+});
+
+async function pending(t: import('node:test').TestContext) {
+  const x = await extension(t); const message = await x.staged();
+  x.tabs.set(1, page()); assert.equal(await x.studio.tick(), 'submitted');
+  return { ...x, message };
+}
+
+test('delivery keeps the tab awake through partial saves and a watcher restart, but never offers the message', async t => {
+  const x = await pending(t);
+  x.f.fake.save(userTurn(x.message)); await x.watch.tick();
+  assert.deepEqual(x.watch.next(), { prompt: ID, state: 'answering', paused: null, continuation: null });
+  assert.throws(() => x.watch.claim('anything'), /not available/);
+  await x.studio.tick(); assert.ok(x.debug.includes('Page.captureScreenshot 1'));
+  const other = x.f.make(); t.after(() => other.close());
+  assert.equal(other.next().state, 'answering');
+  x.f.fake.save(d => d.chunkedPrompt.chunks.push({ role: 'model', text: 'partial' }));
+  await other.tick(); assert.equal(other.next().state, 'answering');
+  x.f.advance(90 * 60_000); await other.tick();
+  x.f.fake.save(d => { d.chunkedPrompt.chunks.at(-1).text += '…'; }); await other.tick();
+  assert.equal(other.next().state, 'answering');
+  assert.equal(x.f.events.filter(e => e.event === 'slow').length, 1);
+  x.f.fake.save(d => { d.chunkedPrompt.chunks.at(-1).finishReason = 'STOP'; });
+  await other.tick(); assert.equal(other.next().state, 'idle');
+  assert.equal(x.f.make().next().state, 'idle');
+});
+
+test('a conversation edit ends answering without re-offering the delivered message', async t => {
+  const x = await pending(t);
+  x.f.fake.save(userTurn(x.message)); await x.watch.tick();
+  assert.equal(x.watch.next().state, 'answering');
+  x.f.fake.save(d => { d.chunkedPrompt.chunks[0].text = 'Changed'; });
+  await x.watch.tick(); assert.notEqual(x.watch.next().state, 'answering'); assert.equal(x.watch.next().continuation, null);
+});
+
+test('unconfirmed Run pauses durably at the hard limit; a slow note is not confirmation', async t => {
+  const x = await pending(t);
+  x.f.advance(15 * 60_000 + 1); await x.watch.tick(); await x.watch.tick();
+  assert.equal(x.f.events.filter(e => e.event === 'slow').length, 1);
+  assert.equal(x.watch.next().state, 'submitted');
+  x.f.advance(45 * 60_000); assert.equal(await x.watch.tick(), 'paused');
+  assert.match(x.watch.paused!, /not confirmed on Drive/);
+  assert.equal(x.f.make().next().state, 'paused'); assert.equal(x.watch.next().continuation, null);
+});
+
+test('a second tab appearing during authorize prevents Run and clears only our composer', async t => {
+  let x!: Awaited<ReturnType<typeof extension>>;
+  x = await extension(t, { hold: route => { if (route === '/studio/authorize') x.tabs.set(2, page({ composer: 'mine' })); } });
+  await x.staged(); const view = page(); x.tabs.set(1, view);
+  assert.equal(await x.studio.tick(), 'failed');
+  assert.deepEqual(view.clicks, []); assert.equal(view.composer.value, ''); assert.equal(x.tabs.get(2)!.composer.value, 'mine');
+  assert.match(x.watch.paused!, /one tab/);
+});
+
+for (const action of ['Stop', 'navigation'] as const) test(action + ' releases a wake while a CDP command is blocked', async t => {
+  const x = await pending(t);
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const command = x.browser.debugger.sendCommand;
+  x.browser.debugger.sendCommand = async (...args) => { await command(...args); entered.resolve(); await resume.promise; };
+  const pass = x.studio.tick(); await entered.promise;
+  try {
+    if (action === 'Stop') await x.studio.control({ op: 'stop', prompt: ID });
+    else { x.tabs.get(1)!.url = 'https://example.org/'; x.updated.fire(1, { url: x.tabs.get(1)!.url }); }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(x.debug.includes('detach 1'));
+  } finally { resume.resolve(); await pass; }
+  assert.ok(!x.debug.includes('Page.captureScreenshot 1'));
+});
+
+for (const change of ['url', 'allow', 'duplicate'] as const) test('attach rechecks ' + change + ' before drawing', async t => {
+  const x = await pending(t);
+  x.browser.debugger.attach = async () => {
+    if (change === 'url') x.tabs.get(1)!.url = 'https://example.org/';
+    if (change === 'allow') x.local.studioAllowed = [];
+    if (change === 'duplicate') x.tabs.set(2, page());
+  };
+  await x.studio.tick();
+  assert.deepEqual(x.debug, ['detach 1']);
+});
+
+test('unknown debugger contention is reported and never detached or retried in that pass', async t => {
+  const x = await pending(t);
+  x.browser.debugger.attach = async () => { x.debug.push('contended'); throw Error('already attached'); };
+  assert.equal(await x.studio.tick(), 'wake_unavailable');
+  assert.deepEqual(x.debug, ['contended']); assert.equal(x.session.studioWake, undefined);
+});
+
+test('a new background releases only the recorded wake lease, even with no chat allowed', async t => {
+  const x = await pending(t); await x.studio.tick();
+  assert.deepEqual(x.session.studioWake, { tab: 1, prompt: ID });
+  x.local.studioAllowed = []; x.debug.length = 0; x.tabs.set(2, page({ prompt: 'not_our_chat123' }));
+  const restarted = x.start(); await restarted.tick(); await restarted.tick();
+  assert.deepEqual(x.debug, ['detach 1']); assert.equal(x.session.studioWake, undefined);
+});
+
+test('Cancel on the debugging bar revokes just its chat until explicitly allowed again', async t => {
+  const x = await pending(t); await x.studio.tick(); x.debug.length = 0;
+  x.detached.fire({ tabId: 2 }, 'canceled_by_user');
+  await x.studio.tick(); assert.deepEqual(x.debug, ['Page.captureScreenshot 1']); x.debug.length = 0;
+  x.detached.fire({ tabId: 1 }, 'canceled_by_user');
+  await x.studio.tick(); await x.studio.tick(); assert.deepEqual(x.debug, []);
+  assert.deepEqual(await x.studio.control({ op: 'allowed', prompt: ID }), { allowed: false });
+  assert.equal(x.session.studioWake, undefined);
+  await x.studio.control({ op: 'allow', prompt: ID });
+  for (let tries = 0; !x.debug.includes('Page.captureScreenshot 1') && tries < 50; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(x.debug.includes('Page.captureScreenshot 1'));
+});
+
+test('an unresponsive debugger command expires and its late reply cannot draw the page', async t => {
+  const x = await pending(t); const resume = Promise.withResolvers<void>();
+  x.browser.debugger.sendCommand = async (_, method) => { x.debug.push(method); await resume.promise; };
+  const pass = x.studio.tick();
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    assert.equal(await Promise.race([pass, new Promise(resolve => { timer = setTimeout(() => resolve('still blocked'), 6500); })]), 'wake_unavailable');
+  } finally { clearTimeout(timer!); resume.resolve(); await pass; }
+  assert.ok(x.debug.includes('detach 1')); assert.ok(!x.debug.includes('Page.captureScreenshot'));
 });
 
 test('live: a slow answer is noted, not paused, and the watch carries on when Drive shows it', async t => {
