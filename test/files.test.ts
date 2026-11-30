@@ -171,9 +171,16 @@ test('a cleanup failure settles the committed answer and stops new work instead 
   assert.equal((await pending).choices[0].message.content,'committed');assert.equal(g.closed,true);
   f.files.removeOwner=original;
 });
+// Returned images are text-checked with macOS Vision; elsewhere Crossfeed refuses them (docs/usage.md), so off macOS these
+// tests stand in a checker that finds no text, and the refusal itself is tested below.
+const visionOrStandIn = process.platform === 'darwin' ? {} : {readImageText: async () => ''};
+test('off macOS, a returned image is refused unchecked',{skip:process.platform==='darwin'},async t=>{
+  const f=store(t,{download:async()=>({status:200,data:png})});
+  await assert.rejects(f.files.scan.readImageText('/nonexistent.png'),(e: any)=>e.code==='file_unverified');
+});
 test('returned files download once, sniff MIME, replay and expire',async t=>{
   let now=Date.now(),downloads=0;
-  const f=store(t,{now:()=>now,download:async()=>{downloads++;return{status:200,data:png};}});
+  const f=store(t,{now:()=>now,download:async()=>{downloads++;return{status:200,data:png};},...visionOrStandIn});
   const g=gateway(t,f.files,{now:()=>now});await g.exchange('client',{worker_label:'sol'});
   const pending=g.submit(input('make image'),'output');const work=(await g.exchange('client',{worker_label:'sol'}) as ClaimedExchange).request;
   const args={worker_label:'sol',request_id:work.request_id,claim_token:work.claim_token,response:'Here',files:[{download_url:'https://example.com/signed',file_id:'file-test',file_name:'output.png',mime_type:'text/plain'}]};

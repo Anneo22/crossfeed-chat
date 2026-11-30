@@ -797,7 +797,9 @@ test('extension pairing HTTP requires extension Origin and owner approval, persi
 
 test('HTTP multimodal job emits native MCP blocks, downloads generated files and protects binary retrieval',async t=>{
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jgekAAAAASUVORK5CYII=','base64');
-  const f=await fixture(t,{audio:{enabled:false},files:{download:async()=>({status:200,data:png})},gateway:{timeoutMs:3000,pollMs:10}});const tokens=await f.connect();
+  // Off macOS returned images are refused unchecked (docs/usage.md); a checker that finds no text stands in for macOS Vision.
+  const vision=process.platform==='darwin'?{}:{readImageText:async()=>''};
+  const f=await fixture(t,{audio:{enabled:false},files:{download:async()=>({status:200,data:png}),...vision},gateway:{timeoutMs:3000,pollMs:10}});const tokens=await f.connect();
   await f.call('/workers/add',{label:'sol',row:'Latest',level:2});
   await f.rpc(tokens.access_token,'tools/call',{name:'gateway_exchange',arguments:{worker_label:'sol'}});
   const data=Buffer.alloc(1100*1024,65);
