@@ -16,15 +16,16 @@ const block = (body: unknown, kind = 'crossfeed-request') => `Working.\n\n\`\`\`
 
 /** An in-memory Drive file behind a gws-shaped runner, plus helpers that act like AI Studio saving. */
 function fakeDrive(base: string) {
-  const state = { version: 1, data: { runSettings: { model: 'models/gemini-test' }, chunkedPrompt: { chunks: [] as any[], pendingInputs: [{ text: '', role: 'user' }] } } as any, updates: 0 };
+  const state = { version: 1, frozen: false, modified: 0, data: { runSettings: { model: 'models/gemini-test' }, chunkedPrompt: { chunks: [] as any[], pendingInputs: [{ text: '', role: 'user' }] } } as any, updates: 0 };
   const runner = (args: string[], cwd?: string) => {
     const params = JSON.parse(args[args.indexOf('--params') + 1]);
     if (args[2] === 'get' && params.alt === 'media') { fs.writeFileSync(path.join(cwd!, args[args.indexOf('--output') + 1]), JSON.stringify(state.data, null, 2)); return { status: 0, stdout: '{}' }; }
-    if (args[2] === 'get') return { status: 0, stdout: JSON.stringify({ id: ID, name: 'Chat', mimeType: PROMPT_MIME, version: String(state.version), modifiedTime: 'now' }) };
+    if (args[2] === 'get') return { status: 0, stdout: JSON.stringify({ id: ID, name: 'Chat', mimeType: PROMPT_MIME, version: String(state.version), modifiedTime: state.modified ? new Date(state.modified).toISOString() : 'now' }) };
     if (args[2] === 'update') { state.data = JSON.parse(fs.readFileSync(path.join(cwd!, args[args.indexOf('--upload') + 1]), 'utf8')); state.version++; state.updates++; return { status: 0, stdout: '{}' }; }
     return { status: 1, stdout: '' };
   };
-  const save = (mutate: (data: any) => void) => { mutate(state.data); state.version++; };
+  // `frozen`: AI Studio's saves as seen live, where Drive's version number stayed the same and only the time moved.
+  const save = (mutate: (data: any) => void) => { mutate(state.data); if (state.frozen) state.modified = (state.modified || 1) + 1; else state.version++; };
   const say = (role: 'user' | 'model', text: string) => save(data => data.chunkedPrompt.chunks.push(role === 'model' ? { text, role, finishReason: 'STOP' } : { text, role }));
   return { state, drive: new DriveSource(ID, path.join(base, 'drive'), runner), runner, save, say };
 }
@@ -636,4 +637,20 @@ test('final review: a message keeps its watcher address and credential, and a re
   const x = await extension(t);
   x.local.studioURL = 'http://127.0.0.1:1024';
   assert.deepEqual(await x.studio.control({ op: 'port' }), { port: '4329' });
+});
+
+test('live: a save that leaves Drive version unchanged is still seen, so the next request is offered', async t => {
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  f.fake.state.frozen = true;
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
+  assert.equal(await watch.tick(), 'waiting');
+  const offer = watch.next().continuation!;
+  const claimed = watch.claim(offer.id); watch.verify(offer.id);
+  f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: claimed.message, role: 'user' }]; });
+  watch.authorize(offer.id); watch.report(offer.id, 'submitted', undefined);
+  f.fake.save(userTurn(claimed.message));
+  f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list', path: '.' }] }));
+  assert.equal(f.fake.state.version, 1);
+  assert.equal(await watch.tick(), 'waiting');
+  assert.equal(watch.next().continuation?.request, 'r2');
 });

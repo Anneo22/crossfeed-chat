@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { decide, parsePrompt, redactCredentials, withPending, validateRequest, visibleFiles } from '../src/studio.ts';
-import { DriveSource, PROMPT_MIME } from '../src/studio-drive.ts';
+import { DriveSource, PROMPT_MIME, changeKey } from '../src/studio-drive.ts';
 import { studioMain } from '../src/studio-cli.ts';
 import { main } from '../src/cli.ts';
 import { Workbench, lineWindow } from '../src/workbench.ts';
@@ -158,7 +158,8 @@ test('a turn stays inside its output budget', async t => {
 test('instructions carry the task id and the CLI runs studio without an API key', async t => {
   const f = fixture(t);
   const logs: string[] = [];
-  await main(['studio', 'instructions', '--root', f.root, '--task', TASK], {}, { fetch: () => { throw new Error('no network'); }, log: message => logs.push(message) });
+  // Its own state folder, never the default one, which a running watcher may hold.
+  await main(['studio', 'instructions', '--root', f.root, '--task', TASK], { CROSSFEED_HOME: path.join(f.base, 'home') }, { fetch: () => { throw new Error('no network'); }, log: message => logs.push(message) });
   assert.match(logs[0], /Task id: cf-Test1234/); assert.match(logs[0], /"repo"/); assert.doesNotMatch(logs[0], new RegExp(f.base));
   await assert.rejects(main(['status'], {}, { fetch: () => { throw new Error('no'); }, log: () => {} }), /CROSSFEED_API_KEY/);
 });
@@ -178,10 +179,13 @@ test('Drive uploads only over the version that was read, with the prompt type, a
   };
   const drive = new DriveSource('file_ABCDEFGHIJ', path.join(base, 'drive'), runner);
   assert.equal(drive.download(), content);
+  const read = changeKey(drive.meta());
   version = '8';
-  assert.throws(() => drive.upload('7', 'next'), /saved the conversation while Crossfeed worked/);
+  assert.throws(() => drive.upload(read, 'next'), /saved the conversation while Crossfeed worked/);
+  // Same metadata but different content (a save Drive did not count): still refused when the content read is given.
+  assert.throws(() => drive.upload(changeKey(drive.meta()), 'next', 'not what Drive holds'), /saved the conversation while Crossfeed worked/);
   assert.equal(calls.some(args => args[2] === 'update'), false);
-  const landed = drive.upload('8', 'next');
+  const landed = drive.upload(changeKey(drive.meta()), 'next', content);
   assert.equal(landed.version, '9'); assert.equal(content, 'next');
   const update = calls.find(args => args[2] === 'update')!;
   assert.equal(update[update.indexOf('--upload-content-type') + 1], PROMPT_MIME);

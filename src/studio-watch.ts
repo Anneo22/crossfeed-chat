@@ -10,7 +10,7 @@ import path from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Workbench } from './workbench.ts';
 import { check, Fault, object, privateDirectory } from './security.ts';
-import { DriveSource } from './studio-drive.ts';
+import { DriveSource, changeKey } from './studio-drive.ts';
 import { DEFAULT_LIMITS, StudioLedger, parsePrompt, planStep } from './studio.ts';
 import type { StudioPrompt } from './studio.ts';
 
@@ -100,7 +100,8 @@ export class StudioWatch {
     if (held && now() - current.claimed_at! > this.options.claimTimeoutMs) { this.pause('the extension claimed the message but never reported; check the chat before restarting'); return 'paused'; }
     if (current?.state === 'submitted' && now() - current.reported_at! > this.options.submitTimeoutMs) { this.pause('the message was submitted but Drive never showed it; check the chat'); return 'paused'; }
     const meta = drive.meta();
-    if (meta.version === this.lastVersion) return 'waiting';
+    const key = changeKey(meta);
+    if (key === this.lastVersion) return 'waiting';
     // AI Studio saves in bursts right after an answer; read only once it has been quiet for a while.
     const age = now() - Date.parse(meta.modifiedTime);
     if (age < this.options.settleMs) return 'waiting';
@@ -108,7 +109,7 @@ export class StudioWatch {
     if (current) {
       const kept = prompt.turns.length >= current.count && digest(prompt, current.count) === current.identity;
       const after = kept ? prompt.turns.slice(current.count) : [];
-      if (kept && after.length === 0) { this.lastVersion = meta.version; return 'waiting'; }
+      if (kept && after.length === 0) { this.lastVersion = key; return 'waiting'; }
       if (kept && after[0].role === 'user' && same(after[0].text, current.message)) {
         // Delivered, by the extension or by hand: this message is never offered again.
         this.mark(current.sha256);
@@ -125,7 +126,7 @@ export class StudioWatch {
     }
     const plan = await planStep(prompt, `drive:${drive.id}`, this.ledger, () => this.workbench(), { task: this.options.task, limits: DEFAULT_LIMITS });
     if (plan.state === 'final') { this.final = plan.final ?? ''; this.note({ event: 'final', task: plan.task }); return 'final'; }
-    this.lastVersion = meta.version;
+    this.lastVersion = key;
     if (plan.state !== 'staged' && plan.state !== 'protocol_error' && plan.state !== 'restage' && plan.state !== 'already_staged') {
       this.note({ event: plan.state, request: plan.request, error: plan.error });
       return 'waiting';

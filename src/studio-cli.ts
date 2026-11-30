@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { defaultDirectory } from './config.ts';
 import { check, Fault } from './security.ts';
 import { Workbench } from './workbench.ts';
-import { DriveSource, listConversations, gwsRunner } from './studio-drive.ts';
+import { DriveSource, listConversations, gwsRunner, changeKey } from './studio-drive.ts';
 import { StudioWatch, extensionToken, serveWatch } from './studio-watch.ts';
 import { Pairing } from './pairing.ts';
 import type { Runner } from './studio-drive.ts';
@@ -74,7 +74,7 @@ export async function studioMain(argv: string[], env: Record<string, string | un
       write = next => {
         fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
         fs.writeFileSync(path.join(backups, `${new Date().toISOString().replace(/[:.]/g, '-')}-${meta.id}.json`), before, { mode: 0o600, flag: 'wx' });
-        return drive.upload(meta.version, next);
+        return drive.upload(changeKey(meta), next, before);
       };
     }
     const prompt = parsePrompt(before);

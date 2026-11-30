@@ -6,7 +6,12 @@ import { spawnSync } from 'node:child_process';
 import { check, Fault, object, privateDirectory } from './security.ts';
 
 export const PROMPT_MIME = 'application/vnd.google-makersuite.prompt';
-export interface DriveMeta { id: string; name: string; mimeType: string; version: string; modifiedTime: string; size?: string }
+export interface DriveMeta { id: string; name: string; mimeType: string; version: string; modifiedTime: string; size?: string; md5Checksum?: string; headRevisionId?: string }
+/**
+ * What tells one saved state of the file from another. Drive's `version` alone is not enough: AI Studio's own saves were
+ * seen to leave it unchanged (30 Nov 2026, version 4 before and after two new turns), so the time, revision and checksum count too.
+ */
+export const changeKey = (meta: DriveMeta) => [meta.version, meta.modifiedTime, meta.headRevisionId ?? '', meta.md5Checksum ?? '', meta.size ?? ''].join('|');
 export type Runner = (args: string[], cwd?: string) => { status: number | null; stdout: string };
 // gws reads --upload and writes --output only inside its working directory, so file transfers run in the scratch folder.
 // configDir selects a separate gws sign-in (GOOGLE_WORKSPACE_CLI_CONFIG_DIR), such as the Google account AI Studio uses.
@@ -31,7 +36,7 @@ export class DriveSource {
     this.id = id; this.scratch = scratch; this.run = run;
   }
   meta(): DriveMeta {
-    const meta = json(this.run, ['drive', 'files', 'get', '--params', JSON.stringify({ fileId: this.id, fields: 'id,name,mimeType,version,modifiedTime,size' })]);
+    const meta = json(this.run, ['drive', 'files', 'get', '--params', JSON.stringify({ fileId: this.id, fields: 'id,name,mimeType,version,modifiedTime,size,md5Checksum,headRevisionId' })]);
     check(object(meta) && meta.id === this.id && typeof meta.version === 'string', 'Drive returned no file metadata', 502, 'studio_drive');
     check(meta.mimeType === PROMPT_MIME, `That Drive file is not an AI Studio conversation (${meta.mimeType})`, 400, 'studio_format');
     return meta as unknown as DriveMeta;
@@ -44,10 +49,12 @@ export class DriveSource {
     check(fs.existsSync(target), 'gws did not save the downloaded conversation', 502, 'studio_drive');
     try { return fs.readFileSync(target, 'utf8'); } finally { fs.rmSync(target, { force: true }); }
   }
-  /** Uploads only if Drive still holds the version that was read, then reads it back to prove it landed. */
-  upload(expectedVersion: string, next: string) {
+  /** Uploads only if Drive still holds what was read (same change key and, when given, the same content), then reads it back to prove it landed. */
+  upload(expected: string, next: string, before?: string) {
     const now = this.meta();
-    check(now.version === expectedVersion, 'AI Studio saved the conversation while Crossfeed worked; nothing was written. Run the step again', 409, 'studio_conflict');
+    const conflict = 'AI Studio saved the conversation while Crossfeed worked; nothing was written. Run the step again';
+    check(changeKey(now) === expected, conflict, 409, 'studio_conflict');
+    if (before !== undefined) check(this.download() === before, conflict, 409, 'studio_conflict');
     const name = `${this.id}.${process.pid}.upload.json`, source = path.join(this.scratch, name);
     fs.writeFileSync(source, next, { mode: 0o600 });
     try {
