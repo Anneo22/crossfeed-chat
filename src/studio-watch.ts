@@ -72,7 +72,7 @@ export class StudioWatch {
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Fault(500, 'studio_watch', 'Watch state is unreadable; move it aside to start over'); }
     // Messages a manual `studio step` staged while this watcher was stopped count as sent; an open offer for one is dropped.
-    for (const digestOf of this.ledger.byHand) if (!this.sent.includes(digestOf)) this.sent.push(digestOf);
+    for (const digestOf of this.ledger.sources[`drive:${options.drive.id}`]?.byHand ?? []) if (!this.sent.includes(digestOf)) this.sent.push(digestOf);
     if (this.current?.state === 'ready' && this.sent.includes(this.current.sha256)) { this.note({ event: 'handled_by_hand', request: this.current.request }); this.current = null; }
   }
   save() {

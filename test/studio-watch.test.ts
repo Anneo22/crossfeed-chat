@@ -538,3 +538,29 @@ test('review 5: attachment key order is not a change, and oversized results carr
   const one = resultsMessage({ task: TASK, request: 'r1' }, huge, undefined, 'aaaaaaaaaaaa'), two = resultsMessage({ task: TASK, request: 'r2' }, huge, undefined, 'bbbbbbbbbbbb');
   assert.match(one, /exceed the turn limit/); assert.notEqual(one, two);
 });
+
+test('review 6: a record from the earlier format is refused, not answered with a guessed correction', async t => {
+  const f = fixture(t);
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
+  fs.mkdirSync(f.directory, { recursive: true, mode: 0o700 });
+  // Written by the first published version: one-turn digest, no format mark.
+  fs.writeFileSync(path.join(f.directory, 'studio-ledger.json'), JSON.stringify({ issued: { [TASK]: 'x' }, sources: { [`drive:${ID}`]: { task: TASK, requests: { r1: { turn: 'old-digest', message: 'old results', at: 'x', state: 'done' } } } } }), { mode: 0o600 });
+  const watch = f.make(); t.after(() => watch.close());
+  assert.equal(await watch.tick(), 'waiting');
+  assert.equal(watch.current, null);
+  assert.equal(f.events.some(event => event.event === 'refused' && /older version/.test(event.error)), true);
+});
+
+test('review 6: results staged by hand in one chat do not block identical results in another', async t => {
+  const f = fixture(t);
+  await studioMain(['instructions', '--root', f.root, '--task', TASK, '--state-dir', path.dirname(f.directory)], {}, { log: () => {} });
+  const ask = block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] });
+  const file = path.join(f.base, 'other-chat.json');
+  fs.writeFileSync(file, JSON.stringify({ chunkedPrompt: { chunks: [{ text: 'Go', role: 'user' }, { text: ask, role: 'model', finishReason: 'STOP' }], pendingInputs: [{ text: '', role: 'user' }] } }));
+  await studioMain(['step', '--root', f.root, '--file', file, '--state-dir', path.dirname(f.directory)], {}, { log: () => {} });
+  const staged = JSON.parse(fs.readFileSync(file, 'utf8')).chunkedPrompt.pendingInputs[0].text;
+  f.fake.say('user', 'Go'); f.fake.say('model', ask);
+  const watch = f.make(); t.after(() => watch.close());
+  assert.equal(await watch.tick(), 'waiting');
+  assert.equal(watch.current!.message, staged); assert.equal(watch.next().state, 'ready');
+});

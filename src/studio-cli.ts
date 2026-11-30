@@ -82,7 +82,10 @@ export async function studioMain(argv: string[], env: Record<string, string | un
     if (stage) {
       // Recorded before the write: whatever happens next, a watcher never offers this message on its own.
       const digestOf = createHash('sha256').update(Buffer.from(plan.message!, 'utf8')).digest('hex');
-      if (!ledger.byHand.includes(digestOf)) { ledger.byHand.push(digestOf); ledger.save(); }
+      const source = ledger.sources[sourceKey];
+      check(source, 'The step has no ledger record to note the staged message in', 500, 'studio_ledger');
+      const byHand = source.byHand ??= [];
+      if (!byHand.includes(digestOf)) { byHand.push(digestOf); ledger.save(); }
       write(withPending(prompt, plan.message!));
     }
     const next: Record<string, string> = {

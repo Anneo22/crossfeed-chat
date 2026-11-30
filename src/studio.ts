@@ -250,26 +250,25 @@ Rules:
 }
 
 // ---- Ledger: one record per executed request, so a re-read file never runs a request twice.
-interface LedgerEntry { turn: string; message: string; at: string; state?: 'claimed' | 'done' }
-interface LedgerSource { task: string; requests: Record<string, LedgerEntry> }
+// `v: 2` marks a record whose `turn` digests the whole conversation with its attachments; older records digest one turn.
+interface LedgerEntry { turn: string; message: string; at: string; state?: 'claimed' | 'done'; v?: number }
+/** `byHand`: digests of messages `studio step` wrote into this conversation's composer, for you to send; a watcher never offers these. */
+interface LedgerSource { task: string; requests: Record<string, LedgerEntry>; byHand?: string[] }
 export class StudioLedger {
   declare file: string; declare lockFile: string; declare sources: Record<string, LedgerSource>; declare issued: Record<string, string>;
-  /** Digests of messages `studio step` wrote into a composer, for you to send: a watcher never offers these. */
-  declare byHand: string[];
   constructor(directory: string) {
     privateDirectory(directory);
     this.file = path.join(directory, 'studio-ledger.json'); this.lockFile = path.join(directory, 'studio.lock');
-    this.sources = {}; this.issued = {}; this.byHand = [];
+    this.sources = {}; this.issued = {};
     try {
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (object(parsed) && object(parsed.sources)) this.sources = parsed.sources as Record<string, LedgerSource>;
       if (object(parsed) && object(parsed.issued)) this.issued = parsed.issued as Record<string, string>;
-      if (object(parsed) && Array.isArray(parsed.byHand)) this.byHand = parsed.byHand.filter((item: unknown) => typeof item === 'string');
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Fault(500, 'studio_ledger', 'Studio ledger is unreadable; move it aside to start over'); }
   }
   save() {
     const temporary = `${this.file}.${process.pid}.tmp`;
-    try { fs.writeFileSync(temporary, JSON.stringify({ sources: this.sources, issued: this.issued, byHand: this.byHand }), { mode: 0o600, flag: 'wx' }); const fd = fs.openSync(temporary, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(temporary, this.file); }
+    try { fs.writeFileSync(temporary, JSON.stringify({ sources: this.sources, issued: this.issued }), { mode: 0o600, flag: 'wx' }); const fd = fs.openSync(temporary, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } fs.renameSync(temporary, this.file); }
     finally { fs.rmSync(temporary, { force: true }); }
   }
   /** One step at a time per state directory. A lock left by a dead process is taken over. */
@@ -317,6 +316,8 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
     return { state: 'restage', task, request: requestId, message: seen.message };
   }
   if (!prompt.pendingEmpty) return { state: 'refused', task, request: requestId, error: 'The composer already holds other text; clear it or submit it first' };
+  // A record from before conversation-wide digests cannot be matched to this conversation: no results and no correction are guessed.
+  if (seen && seen.v !== 2) return { state: 'refused', task, request: requestId, error: `Request ${requestId} was recorded by an older version of Crossfeed and cannot be matched safely; check the chat, then ask Gemini for a new request id` };
   let message: string, ops: StepPlan['ops'];
   // The reference ties a correction to the conversation it answers, so the same correction text never repeats for another one.
   if (seen) message = protocolErrorMessage(task, `request id ${requestId} was already used; use a new id`, turnDigest.slice(0, 12));
@@ -324,12 +325,12 @@ export async function planStep(prompt: StudioPrompt, sourceKey: string, ledger: 
   else {
     if (options.dryRun) return { state: 'would_execute', task, request: requestId, ops: decision.request.ops.map(op => ({ id: op.id, op: op.op, ok: (OPS as readonly string[]).includes(op.op) })) };
     // Claim durably before running, so a crash cannot lead to a silent second run.
-    source.requests[requestId] = { turn: turnDigest, message: '', at: new Date().toISOString(), state: 'claimed' }; ledger.sources[sourceKey] = source; ledger.save();
+    source.requests[requestId] = { turn: turnDigest, message: '', at: new Date().toISOString(), state: 'claimed', v: 2 }; ledger.sources[sourceKey] = source; ledger.save();
     const outcomes = await execute(decision.request, bench(), limits);
     message = resultsMessage(decision.request, outcomes, limits, turnDigest.slice(0, 12)); ops = outcomes.map(({ id, op, ok }) => ({ id, op, ok }));
   }
   const key = seen ? `${requestId}~${turnDigest.slice(0, 12)}` : requestId;
-  if (!options.dryRun) { source.requests[key] = { turn: turnDigest, message, at: new Date().toISOString(), state: 'done' }; ledger.sources[sourceKey] = source; ledger.save(); }
+  if (!options.dryRun) { source.requests[key] = { turn: turnDigest, message, at: new Date().toISOString(), state: 'done', v: 2 }; ledger.sources[sourceKey] = source; ledger.save(); }
   return { state: decision.state === 'invalid' || seen ? 'protocol_error' : 'staged', task, request: requestId, message, ops };
 }
 
