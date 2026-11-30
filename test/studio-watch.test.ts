@@ -392,7 +392,7 @@ function page(options: { composer?: string; generating?: boolean; attachment?: b
   const doc: any = { activeElement: null as any };
   const box = { querySelector: () => state.attachment ? {} : null };
   const attributes: Record<string, string> = { 'aria-label': 'Enter a prompt' };
-  const composer: any = { value: options.composer ?? '', selectionStart: 0, selectionEnd: 0, closest: () => box, dispatchEvent: () => true, attributes,
+  const composer: any = { isConnected: true, value: options.composer ?? '', selectionStart: 0, selectionEnd: 0, closest: () => box, dispatchEvent: () => true, attributes,
     getAttribute: (name: string) => attributes[name] ?? null, setAttribute: (name: string, value: string) => { attributes[name] = value; }, removeAttribute: (name: string) => { delete attributes[name]; },
     focus() { if (!state.focusStolen) doc.activeElement = composer; }, select() { composer.selectionStart = 0; composer.selectionEnd = composer.value.length; } };
   const run = { get disabled() { return false; }, get textContent() { return state.generating ? 'progress_activity Stop' : 'Run keyboard_return'; },
@@ -414,7 +414,7 @@ async function extension(t: import('node:test').TestContext, options: { paired?:
   const port = 46000 + Math.floor(Math.random() * 3000);
   const origin = `chrome-extension://${'a'.repeat(32)}`, key = 'k'.repeat(43);
   const proof = createHash('sha256').update(key).digest('base64url');
-  const server = await serveWatch(watch, extensionToken(f.directory), port, (candidate, from) => !!options.paired && candidate === proof && from === origin);
+  const server = await serveWatch(watch, extensionToken(f.directory), port, from => options.paired && from === origin ? [proof] : []);
   t.after(() => new Promise(resolve => server.close(resolve)));
   const local: Record<string, any> = { studioURL: `http://127.0.0.1:${port}`, ...(options.paired ? { key, studioAllowed: [] } : { studioToken: extensionToken(f.directory), studioAllowed: [ID] }) };
   const session: Record<string, any> = {};
@@ -439,7 +439,7 @@ async function extension(t: import('node:test').TestContext, options: { paired?:
       sendCommand: async (target: { tabId: number }, method: string, params: Record<string, unknown>) => { if (method === 'Emulation.setFocusEmulationEnabled') assert.deepEqual(params, { enabled: true }); if (method === 'Page.setWebLifecycleState') assert.deepEqual(params, { state: 'active' }); debug.push(`${method} ${target.tabId}`); },
     },
     storage: { local: area(local), session: area(session) },
-    tabs: { onUpdated: updated, query: async ({ url }: { url: string }) => [...tabs].filter(([, view]) => url === 'https://aistudio.google.com/*' && view.url.startsWith('https://aistudio.google.com/')).map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
+    tabs: { onUpdated: updated, query: async ({ url }: { url?: string }) => [...tabs].filter(([, view]) => !url || url === 'https://aistudio.google.com/*' && view.url.startsWith('https://aistudio.google.com/')).map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
     scripting: { executeScript: async ({ target, func, args }: any) => {
       const view = tabs.get(target.tabId);
       calls.push(args[0]);
@@ -452,7 +452,7 @@ async function extension(t: import('node:test').TestContext, options: { paired?:
   };
   const fetcher = async (url: string, init: any) => { await options.hold?.(new URL(url).pathname); return fetch(url, { ...init, headers: { ...init.headers, Origin: origin } }) as any; };
   // The loop's 3-second rest never ends here, so a loop started by `allow` makes one pass and stops.
-  const start = () => makeStudio(browser as any, fetcher, ms => ms === 3000 ? new Promise(() => {}) : Promise.resolve());
+  const start = (wire = fetcher) => makeStudio(browser as any, wire, ms => ms === 3000 ? new Promise(() => {}) : Promise.resolve());
   const studio = start();
   const staged = async () => {
     f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
@@ -517,12 +517,12 @@ test('watcher consent: polling and the popup stay silent except while an AI Stud
   const poll = async () => { await x.studio.tick(); await x.studio.control({ op: 'status' }); };
   await poll(); assert.deepEqual(routes, []);
   view.url = 'https://aistudio.google.com/'; await poll();
-  assert.deepEqual(routes, ['/studio/next', '/studio/next']);
-  x.tabs.clear(); await poll(); assert.equal(routes.length, 2);
+  assert.deepEqual(routes, ['/studio/hello', '/studio/next', '/studio/next']);
+  x.tabs.clear(); await poll(); assert.equal(routes.length, 3);
   // A saved token alone permits a popup status request, as before; it doesn't start silent background polling.
   x.local.studioToken = extensionToken(x.f.directory);
-  await x.studio.tick(); assert.equal(routes.length, 2);
-  await x.studio.control({ op: 'status' }); assert.equal(routes.length, 3);
+  await x.studio.tick(); assert.equal(routes.length, 3);
+  await x.studio.control({ op: 'status' }); assert.deepEqual(routes.slice(3), ['/studio/hello', '/studio/next']);
 });
 
 test('the extension writes into the one empty composer and presses Run exactly once', async t => {
@@ -606,7 +606,7 @@ test('the watcher accepts a paired Crossfeed Chat extension without a token, and
   const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
   const port = 45000 + Math.floor(Math.random() * 900);
   const secret = 'k'.repeat(43), origin = `chrome-extension://${'a'.repeat(32)}`;
-  const server = await serveWatch(watch, extensionToken(f.directory), port, (key, from) => key === secret && from === origin); t.after(() => new Promise(resolve => server.close(resolve)));
+  const server = await serveWatch(watch, extensionToken(f.directory), port, from => from === origin ? [secret] : []); t.after(() => new Promise(resolve => server.close(resolve)));
   const call = (headers: Record<string, string>) => fetch(`http://127.0.0.1:${port}/studio/next`, { headers });
   assert.equal((await call({ Authorization: `Bearer ${secret}`, Origin: origin })).status, 200);
   assert.equal((await call({ Authorization: `Bearer ${secret}`, Origin: `chrome-extension://${'b'.repeat(32)}` })).status, 401);
@@ -653,11 +653,10 @@ test('without a Studio tab or token, explicit Allow enables polling; the pairing
   assert.equal(((await studio.control({ op: 'status' })) as any).body.error, 'nothing_allowed'); assert.deepEqual(seen, []);
   await studio.control({ op: 'allow', prompt: ID });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(await studio.tick(), 'idle');
-  assert.equal(seen.at(-1)!.url, 'http://127.0.0.1:4400/studio/next');
+  await studio.control({ op: 'status' });
+  assert.ok(seen.length > 0 && seen.every(call => call.url === 'http://127.0.0.1:4400/studio/hello'));
   const proof = createHash('sha256').update('k'.repeat(43)).digest('base64url');
-  assert.equal(seen.at(-1)!.auth, `Bearer ${proof}`);
-  assert.equal(seen.some(call => call.auth.includes('k'.repeat(43))), false);
+  assert.ok(seen.every(call => call.auth === undefined));
 
   // The watcher takes that proof from the extension's own origin, never the secret itself, and answers a POST.
   const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
@@ -665,7 +664,7 @@ test('without a Studio tab or token, explicit Allow enables polling; the pairing
   const origin = `chrome-extension://${'a'.repeat(32)}`;
   fs.writeFileSync(path.join(path.dirname(f.directory), 'extension-pairings.json'), JSON.stringify({ approved: [{ id: 'p'.repeat(32), code: 'ABCD-0123', origin, state: 'approved', created_at: 1, approved_at: 2, secret_hash: proof }] }), { mode: 0o600 });
   const port = 44000 + Math.floor(Math.random() * 900);
-  const server = await serveWatch(watch, extensionToken(f.directory), port, (key, from) => new Pairing(path.dirname(f.directory)).authenticateProof(key, from));
+  const server = await serveWatch(watch, extensionToken(f.directory), port, from => new Pairing(path.dirname(f.directory)).watcherKeys(from));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const call = (auth: string, from?: string) => fetch(`http://127.0.0.1:${port}/studio/next`, { method: 'POST', body: '{}', headers: { Authorization: `Bearer ${auth}`, ...(from ? { Origin: from } : {}) } });
   assert.equal((await call(proof, origin)).status, 200);
@@ -1009,6 +1008,186 @@ test('popup explains a missing tab with only a token on cold start', async t => 
   const studio = x.start();
   for (let i = 0; i < 2; i++) assert.match((await studio.control({ op: 'status' }) as any).wakeIssue, /open .*tab/i);
   assert.equal(log.mock.callCount(), 1);
+});
+
+
+for (const action of ['write', 'clear']) test('R3: attachment restored by ' + action + ' focus is never edited', async t => {
+  let view!: ReturnType<typeof page>;
+  const attachOnFocus = () => {
+    const focus = view.composer.focus;
+    view.composer.focus = () => { focus(); view.state.attachment = true; };
+  };
+  const x = await extension(t, { hold: route => {
+    if (action === 'clear' && route === '/studio/authorize') { attachOnFocus(); x.local.studioStopped = [ID]; }
+  } });
+  const message = await x.staged(); view = page(); x.tabs.set(1, view);
+  if (action === 'write') attachOnFocus();
+  let edits = 0;
+  const edit = view.doc.execCommand;
+  view.doc.execCommand = (...args: any[]) => { edits++; return edit(...args); };
+  assert.equal(await x.studio.tick(), 'failed');
+  assert.equal(edits, action === 'write' ? 0 : 1); assert.equal(view.composer.value, action === 'write' ? '' : message);
+  assert.deepEqual(view.clicks, []); assert.ok(x.watch.paused);
+});
+
+test('R3: Cancel waking a worker between attach dispatch and held persistence stops the chat', async t => {
+  const x = await pending(t);
+  const entered = Promise.withResolvers<void>(), set = x.browser.storage.session.set;
+  x.browser.storage.session.set = async values => {
+    if (values.studioWake?.state === 'held') { entered.resolve(); await new Promise(() => {}); }
+    return set(values);
+  };
+  void x.studio.tick(); await entered.promise;
+  assert.ok(x.debug.includes('attach 1'));
+  x.detached.reset(); x.updated.reset(); const restarted = x.start();
+  x.detached.fire({ tabId: 1 }, 'canceled_by_user'); await restarted.tick();
+  assert.deepEqual(x.local.studioStopped, [ID]); assert.equal(x.session.studioWake, undefined);
+  assert.equal((await restarted.control({ op: 'status', prompt: ID }) as any).allowed, false);
+});
+
+test('R3: recovered attaching intent never licenses detach, even on the right chat', async t => {
+  const x = await pending(t); x.local.studioStopped = [ID];
+  x.session.studioWake = { state: 'attaching', prompt: ID, tab: 1 };
+  let attached = true;
+  Object.assign(x.browser.debugger, { getTargets: async () => [{ tabId: 1, attached }] });
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  const studio = x.start(); await studio.tick(); now += 70_000; await studio.tick();
+  assert.deepEqual(x.debug, []); assert.equal(x.session.studioWake.state, 'attaching');
+  attached = false; now += 70_000; await studio.tick();
+  assert.equal(x.session.studioWake, undefined); assert.deepEqual(x.debug, []);
+});
+
+test('R3: rejected detach stays visible while stopped and retries only with positive ownership', async t => {
+  const x = await pending(t); await x.studio.tick();
+  let calls = 0, now = Date.now(); t.mock.method(Date, 'now', () => now);
+  x.browser.debugger.detach = async () => { if (++calls === 1) throw Error('temporary'); };
+  await x.studio.control({ op: 'stop', prompt: ID }); await x.studio.tick();
+  const status = () => x.studio.control({ op: 'status', prompt: ID }) as Promise<any>;
+  assert.match((await status()).wakeIssue, /releas/i); assert.equal(calls, 1);
+  const tab = x.tabs.get(1)!, url = tab.url;
+  tab.url = 'https://chatgpt.com/'; now += 70_000; await x.studio.tick();
+  assert.equal(calls, 1); assert.equal(x.session.studioWake.state, 'releasing');
+  tab.url = url; await x.studio.tick(); assert.equal(calls, 1); // backoff
+  now += 70_000; await x.studio.tick(); assert.equal(calls, 2); assert.equal(x.session.studioWake, undefined);
+  assert.equal((await status()).wakeIssue, '');
+});
+
+test('R3: recovery revisits an unreadable saved target after backoff', async t => {
+  const x = await pending(t); await x.studio.tick();
+  x.local.studioStopped = [ID]; x.debug.length = 0; x.detached.reset(); x.updated.reset();
+  const get = x.browser.tabs.get; x.browser.tabs.get = async () => { throw Error('unreadable'); };
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  const studio = x.start(); await studio.tick();
+  assert.deepEqual(x.debug, []); assert.equal(x.session.studioWake.state, 'releasing');
+  x.browser.tabs.get = get; now += 70_000; await studio.tick();
+  assert.deepEqual(x.debug, ['detach 1']); assert.equal(x.session.studioWake, undefined);
+});
+
+for (const paired of [false, true]) test('R3: listener without watcher proof gets no bearer, consent or action; paired=' + paired, async t => {
+  const x = await extension(t, { paired }); await x.staged(); x.tabs.set(1, page());
+  const fake = x.watch.next(), paths: string[] = [];
+  let credentialSent = false;
+  const studio = x.start(async (url, init) => {
+    paths.push(new URL(url).pathname);
+    credentialSent ||= !!init.headers.Authorization;
+    return { ok: true, status: 200, json: async () => fake };
+  });
+  x.local.studioAllowed = ['another_chat_123'];
+  const status = await studio.control({ op: 'status', prompt: ID }) as any;
+  assert.equal(credentialSent, false); assert.equal(status.allowed, false); assert.equal(status.watcherNamed, false);
+  x.local.studioAllowed = [ID]; await studio.tick();
+  assert.ok(paths.length >= 2 && paths.every(path => path === '/studio/hello')); assert.equal(credentialSent, false);
+  assert.deepEqual(x.calls, []); assert.deepEqual(x.debug, []);
+});
+
+test('R3: a listener replacing a verified watcher cannot use its cached ticket to forge consent', async t => {
+  const x = await extension(t); await x.staged(); x.tabs.set(1, page()); x.local.studioAllowed = [];
+  let fake = false, leaked = false; const routes: string[] = [];
+  const studio = x.start(async (url, init) => {
+    if (!fake) return fetch(url, init);
+    routes.push(new URL(url).pathname); leaked ||= JSON.stringify(init).includes(x.local.studioToken);
+    return { ok: true, status: 200, json: async () => x.watch.next() };
+  });
+  const status = () => studio.control({ op: 'status', prompt: ID }) as Promise<any>;
+  assert.equal((await status()).watcherNamed, true);
+  fake = true; assert.equal((await status()).watcherNamed, false); await studio.tick();
+  assert.equal(leaked, false); assert.deepEqual(routes, ['/studio/next', '/studio/hello']); assert.deepEqual(x.calls, []);
+});
+
+test('R3: watcher answers a fresh nonce, binds the proof to this port and refuses wrong origins', async t => {
+  const x = await extension(t, { paired: true });
+  const { createHmac } = await import('node:crypto');
+  const { port } = new URL(x.local.studioURL), origin = 'chrome-extension://' + 'a'.repeat(32);
+  const call = (route: string, body: unknown, from: string, auth?: string) => fetch(x.local.studioURL + route, {
+    method: 'POST', headers: { Origin: from, ...(auth ? { Authorization: auth } : {}) }, body: JSON.stringify(body),
+  });
+  const nonce = 'c'.repeat(64), proof = createHash('sha256').update(x.local.key).digest('base64url');
+  const mac = (...fields: unknown[]) => createHmac('sha256', proof).update(JSON.stringify(['crossfeed-studio-v1', ...fields])).digest('hex');
+  assert.equal((await call('/studio/hello', { nonce }, 'https://aistudio.google.com')).status, 403);
+  const hello = await call('/studio/hello', { nonce }, origin); assert.equal(hello.status, 200);
+  const { ticket, proofs } = await hello.json();
+  assert.ok(proofs.includes(mac('hello', port, nonce, ticket))); assert.ok(!proofs.includes(mac('hello', '999', nonce, ticket)));
+  const auth = 'Studio ' + ticket + '.' + mac('call', port, ticket, '/studio/next', {});
+  assert.equal((await call('/studio/next', {}, 'chrome-extension://' + 'b'.repeat(32), auth)).status, 401);
+  assert.equal((await call('/studio/next', {}, origin, auth)).status, 200);
+  assert.equal((await call('/studio/next', {}, origin, auth)).status, 401);
+});
+
+test('R3: a competing pendingUrl in the final tab query blocks Run', async t => {
+  let armed = false;
+  const x = await extension(t, { hold: route => { if (route === '/studio/authorize') armed = true; } });
+  await x.staged(); const view = page(); x.tabs.set(1, view);
+  const query = x.browser.tabs.query;
+  x.browser.tabs.query = async filter => {
+    const tabs = await query(filter);
+    if (armed) tabs.push({ id: 2, url: 'https://example.org/', pendingUrl: view.url } as any);
+    return tabs;
+  };
+  assert.equal(await x.studio.tick(), 'failed'); assert.deepEqual(view.clicks, []); assert.equal(view.composer.value, '');
+});
+
+test('R3: undeliverable reports retry at their own endpoint without blocking a different offer', async t => {
+  let oldDown = true, oldCalls = 0, now = Date.now(); t.mock.method(Date, 'now', () => now);
+  const a = await extension(t, { paired: true, hold: route => {
+    if (route === '/studio/report' && oldDown) { oldCalls++; throw Error('old watcher offline'); }
+  } });
+  await a.staged(); a.tabs.set(1, page()); await a.studio.tick(); a.tabs.clear();
+  await a.studio.tick(); await a.studio.tick(); assert.equal(oldCalls, 2);
+  const b = await extension(t); fs.writeFileSync(path.join(b.f.root, 'README.md'), 'different offer'); await b.staged();
+  a.local.studioURL = b.local.studioURL; a.local.studioToken = b.local.studioToken; a.tabs.set(1, page());
+  oldDown = false; // Its retry is not due yet; the new watcher's report must arrive at B, not A.
+  assert.equal(await a.studio.tick(), 'submitted');
+  assert.equal(b.watch.current!.state, 'submitted'); assert.equal(a.watch.current!.state, 'authorized');
+  const status = () => a.studio.control({ op: 'status' }) as Promise<any>;
+  assert.deepEqual((await status()).pendingReports, [{ port: new URL(a.session.studioReports[0].endpoint.url).port, outcome: 'submitted' }]);
+  assert.notEqual(a.session.studioReports[0].endpoint.url, a.local.studioURL);
+  now += 70_000; a.tabs.clear(); await a.studio.tick();
+  assert.equal(a.watch.current!.state, 'submitted'); assert.deepEqual((await status()).pendingReports, []);
+  const c = await extension(t); await c.staged(); a.local.studioURL = c.local.studioURL; a.local.studioToken = c.local.studioToken;
+  const view = page(); a.tabs.set(1, view);
+  assert.equal(await a.start().tick(), 'already_handled'); assert.deepEqual(view.clicks, []);
+});
+
+test('R3: popup tracks the current offer refusal and clears it on submission', async t => {
+  const x = await extension(t); await x.staged();
+  const status = () => x.studio.control({ op: 'status' }) as Promise<any>;
+  const check = async (expected: string) => { assert.equal(await x.studio.tick(), expected); assert.equal((await status()).offerIssue, expected); };
+  await check('no_tab'); x.tabs.set(1, page({ composer: 'mine' })); x.tabs.set(2, page());
+  await check('several_tabs'); x.tabs.delete(2);
+  assert.equal((await status()).offerIssue, 'draft_present'); // No intervening background pass.
+  x.tabs.get(1)!.composer.value = ''; assert.equal((await status()).offerIssue, '');
+  x.tabs.get(1)!.composer.value = 'mine'; await check('draft_present');
+  x.local.studioStopped = [ID]; await check('not_allowed');
+  x.local.studioStopped = []; x.tabs.set(1, page()); assert.equal(await x.studio.tick(), 'submitted');
+  assert.equal((await status()).offerIssue, '');
+});
+
+test('R3: usage states the Stop, final-tab and cleanup limits and the watcher identity check', () => {
+  const usage = fs.readFileSync(new URL('../docs/usage.md', import.meta.url), 'utf8');
+  assert.match(usage, /already dispatched to Chrome cannot be recalled/i);
+  assert.match(usage, /tab opened after the final tab check/i);
+  assert.match(usage, /navigated or user-modified composer may not be safe to clear/i);
+  assert.match(usage, /listener on that port to prove it knows the watcher token or approved pairing fingerprint/i);
 });
 
 test('help distinguishes manual Run, Drive write race and best-effort hidden-window wake', async () => {

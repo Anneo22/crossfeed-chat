@@ -42,8 +42,13 @@ async function refresh() {
   watcher.textContent = next?.ok ? `Watcher: ${body.state}${body.paused ? ` (${body.paused})` : ''}${prompt && body.prompt && body.prompt !== prompt ? '; it watches another chat' : ''}`
   : next?.body?.error === 'nothing_allowed' && next.wakeIssue ? 'Last known watcher: awaiting an answer.'
   : next?.body?.error === 'nothing_allowed' ? 'Allow a chat to connect to the watcher.'
+  : next?.body?.error === 'unverified_watcher' ? 'Watcher proof failed. Check the port, token or pairing and update the watcher.'
   : next?.status === 401 ? 'The watcher does not recognise this extension: pair it with the local server, or paste the watcher token below.'
   : 'No watcher running. Start crossfeed-chat studio watch for this chat.';
+  if (next?.offerIssue) watcher.textContent += ` Offer waiting: ${next.offerIssue.replaceAll('_', ' ')}.`;
+  for (const report of next?.pendingReports ?? []) watcher.textContent += ` Pending ${report.outcome} report for watcher port ${report.port ?? '(unknown)'}. The message will not be resent.`;
   if (next?.wakeIssue) watcher.textContent += ` ${next.wakeIssue}`;
 }
-await refresh();
+// Keep an open popup current without stacking status calls behind a slow watcher.
+async function pollStatus() { try { await refresh(); } finally { setTimeout(() => void pollStatus(), 3000); } }
+await pollStatus();

@@ -7,9 +7,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import type { Server } from 'node:http';
 import path from 'node:path';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { Workbench } from './workbench.ts';
-import { check, Fault, object, privateDirectory } from './security.ts';
+import { transcript, isChallenge } from '../extension/studio-auth.ts';
+import { check, equal, Fault, object, privateDirectory } from './security.ts';
 import { DriveSource, changeKey } from './studio-drive.ts';
 import { DEFAULT_LIMITS, StudioLedger, parsePrompt, planStep } from './studio.ts';
 import type { StudioPrompt } from './studio.ts';
@@ -240,37 +241,51 @@ export class StudioWatch {
   async close() { await this.bench?.close(); }
 }
 
-/** Local HTTP endpoint for the extension: 127.0.0.1 only, bearer token, no CORS, Host checked against DNS rebinding. */
-/**
- * The extension endpoint. It accepts the watcher's own token, or (when `paired` is given) the credential of a Crossfeed Chat
- * extension paired with the local server, sent from that extension's own origin. Any web page origin is refused.
- */
-export function serveWatch(watch: StudioWatch, token: string, port: number, paired?: (secret: string, origin: string) => boolean) {
-  const expected = Buffer.from(`Bearer ${token}`);
-  const server = http.createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {
+/** Token/paired bearer clients remain compatible. The extension itself sends only one-use MACs.
+ * Each authenticated reply supplies the next watcher challenge, saving a hello round trip.
+ * A different process taking over the port can neither use a call nor forge a reply. */
+export function serveWatch(watch: StudioWatch, token: string, port: number, paired?: (origin: string) => string[]) {
+  const challenges = new Set<string>();
+  const challenge = () => {
+    if (challenges.size >= 4096) challenges.delete(challenges.values().next().value!);
+    const nonce = randomBytes(32).toString('hex'); challenges.add(nonce); return nonce;
+  };
+  const mac = (key: string, data: string) => createHmac('sha256', key).update(data).digest('hex');
+  const server = http.createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, async (request, response) => {
     const send = (status: number, body: unknown) => { response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(body)); };
-    const host = request.headers.host ?? '';
-    const header = String(request.headers.authorization ?? ''), auth = Buffer.from(header);
-    const origin = request.headers.origin;
-    const extension = typeof origin === 'string' && /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
-    if (origin !== undefined && !extension) return send(403, { error: 'forbidden' });
-    const own = auth.length === expected.length && timingSafeEqual(auth, expected);
-    const viaPairing = !own && extension && !!paired && /^Bearer [A-Za-z0-9_-]{43}$/.test(header) && paired(header.slice(7), origin as string);
-    if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(host) || !(own || viaPairing)) return send(401, { error: 'unauthorized' });
-    const url = new URL(request.url ?? '/', `http://${host}`);
-    // The extension asks with a POST, so Chrome always sends its Origin; a GET still works with the token.
-    if (url.pathname === '/studio/next' && (request.method === 'GET' || request.method === 'POST')) return send(200, watch.next());
-    if (request.method !== 'POST' || !['/studio/claim', '/studio/verify', '/studio/authorize', '/studio/report'].includes(url.pathname)) return send(404, { error: 'not_found' });
-    void (async () => {
-      try {
-        const chunks: Buffer[] = []; let size = 0;
-        for await (const chunk of request) { size += chunk.length; check(size <= 4096, 'Request too large', 413); chunks.push(chunk); }
-        const input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        const routes: Record<string, () => unknown> = { '/studio/claim': () => watch.claim(input.id), '/studio/verify': () => watch.verify(input.id), '/studio/authorize': () => watch.authorize(input.id), '/studio/report': () => watch.report(input.id, input.outcome, input.detail) };
-        send(200, routes[url.pathname]());
-      } catch (error) { send(error instanceof Fault ? error.status : 400, { error: error instanceof Fault ? error.code : 'invalid_request', message: error instanceof Fault ? error.message : 'Invalid request' }); }
-    })();
+    const host = request.headers.host ?? '', origin = request.headers.origin;
+    if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(host)) return send(401, { error: 'unauthorized' });
+    if (origin !== undefined && !(typeof origin === 'string' && /^chrome-extension:\/\/[a-p]{32}$/.test(origin))) return send(403, { error: 'forbidden' });
+    const route = request.url ?? '/', header = String(request.headers.authorization ?? ''), p = String(port);
+    const hello = route === '/studio/hello' && request.method === 'POST';
+    const signed = /^Studio ([0-9a-f]{64})\.([0-9a-f]{64})$/.exec(header);
+    let reply = send;
+    try {
+      const keys = [token, ...(origin && paired ? paired(origin) : [])];
+      if (!hello && !signed && !keys.some(key => equal(header, 'Bearer ' + key))) return send(401, { error: 'unauthorized' });
+      if (signed && (!challenges.has(signed[1]) || request.method !== 'POST')) return send(401, { error: 'unauthorized' });
+      const chunks: Buffer[] = []; let size = 0;
+      for await (const chunk of request) { size += chunk.length; check(size <= 4096, 'Request too large', 413); chunks.push(chunk); }
+      const input = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (hello) {
+        check(isChallenge(input.nonce), 'Invalid watcher challenge');
+        const ticket = challenge();
+        return send(200, { ticket, proofs: keys.map(key => mac(key, transcript('hello', p, input.nonce, ticket))) });
+      }
+      if (signed) {
+        const ticket = signed[1];
+        const key = keys.find(key => equal(signed[2], mac(key, transcript('call', p, ticket, route, input))));
+        if (!key || !challenges.delete(ticket)) return send(401, { error: 'unauthorized' });
+        reply = (status, body) => {
+          const next = challenge();
+          send(status, { body, ticket: next, proof: mac(key, transcript('reply', p, ticket, route, status, next, body)) });
+        };
+      }
+      if (route === '/studio/next' && (request.method === 'GET' || request.method === 'POST')) return reply(200, watch.next());
+      const routes: Record<string, () => unknown> = { '/studio/claim': () => watch.claim(input.id), '/studio/verify': () => watch.verify(input.id), '/studio/authorize': () => watch.authorize(input.id), '/studio/report': () => watch.report(input.id, input.outcome, input.detail) };
+      if (request.method !== 'POST' || !Object.hasOwn(routes, route)) return reply(404, { error: 'not_found' });
+      reply(200, routes[route]());
+    } catch (error) { reply(error instanceof Fault ? error.status : 400, { error: error instanceof Fault ? error.code : 'invalid_request', message: error instanceof Fault ? error.message : 'Invalid request' }); }
   });
   return new Promise<Server>((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => resolve(server)); });
 }
-

@@ -4,8 +4,10 @@
 //   PLAYWRIGHT_CORE_DIR=/path/containing/node_modules/ CHROMIUM=/path/to/chromium node scripts/studio-browser-check.mjs
 // Without touching the popup or allowlist, passes when Run is pressed exactly once and the watcher ends on the final answer.
 // With E2E_FOCUS_DRAFT="some text", focus restores a saved draft; the watcher must pause without typing or pressing Run.
+// With E2E_FOCUS_ROUTE=1, focus navigates to a different chat in the same document.
 // With E2E_DRAFT="some text" in the composer, passes when nothing is pressed and the text stays.
 import fs from 'node:fs';
+import { passed } from './studio-browser-outcome.ts';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
@@ -44,6 +46,7 @@ const html = () => {
 <script>
 const area = document.querySelector('textarea'); area.value = ${JSON.stringify(process.env.E2E_DRAFT || pending)};
 if (${JSON.stringify(!!process.env.E2E_FOCUS_DRAFT)}) area.addEventListener('focus', () => { area.value = ${JSON.stringify(process.env.E2E_FOCUS_DRAFT || '')}; }, { once: true });
+if (${JSON.stringify(!!process.env.E2E_FOCUS_ROUTE)}) area.addEventListener('focus', () => history.replaceState({}, '', '/prompts/other_studio_chat'), { once: true });
 area.addEventListener('input', () => { window.typed = (window.typed || 0) + 1; });
 const run = document.querySelector('button[aria-label="Run"]');
 run.addEventListener('click', async () => {
@@ -100,7 +103,7 @@ try {
   }
   const composer = await page.evaluate(() => document.querySelector('textarea').value).catch(() => null);
   const typed = await page.evaluate(() => window.typed || 0).catch(() => null);
-  result = { watcherExit: watcher.exitCode, runs, typed, states, composer, final: fs.existsSync(path.join(work, 'final.md')) ? fs.readFileSync(path.join(work, 'final.md'), 'utf8').trim() : null,
+  result = { path: new URL(page.url()).pathname, watcherExit: watcher.exitCode, runs, typed, states, composer, final: fs.existsSync(path.join(work, 'final.md')) ? fs.readFileSync(path.join(work, 'final.md'), 'utf8').trim() : null,
     events: log.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line).event; } catch { return line.slice(0, 80); } }) };
 } finally {
   await browser.close();
@@ -109,5 +112,4 @@ try {
 }
 console.log(JSON.stringify(result, null, 2));
 fs.rmSync(work, { recursive: true, force: true });
-// A focus handler that restores a draft must stop the pass before any write, not just before Run.
-process.exitCode = process.env.E2E_FOCUS_DRAFT ? (result.watcherExit === 2 && !result.runs && !result.typed && result.composer === process.env.E2E_FOCUS_DRAFT ? 0 : 1) : process.env.E2E_DRAFT ? (result && result.runs === 0 && result.composer === process.env.E2E_DRAFT ? 0 : 1) : (result && result.watcherExit === 0 && result.runs === 1 && result.final ? 0 : 1);
+process.exitCode = passed(result, process.env) ? 0 : 1;
