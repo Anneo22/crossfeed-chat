@@ -8,6 +8,7 @@ import { check, Fault } from './security.ts';
 import { Workbench } from './workbench.ts';
 import { DriveSource, listConversations, gwsRunner } from './studio-drive.ts';
 import { StudioWatch, extensionToken, serveWatch } from './studio-watch.ts';
+import { Pairing } from './pairing.ts';
 import type { Runner } from './studio-drive.ts';
 import { StudioLedger, instructions, newTask, parsePrompt, planStep, withPending, writeLocal, DEFAULT_LIMITS } from './studio.ts';
 
@@ -23,10 +24,10 @@ export const studioHelp = `Crossfeed Chat · AI Studio bridge (phase 1: read-onl
         composer and press Run. Never runs a request twice and never overwrites your own draft.
   studio watch --root REPO --drive FILE_ID [--task ID] [--port 4329] [--interval 5] [--max-turns 40] [--out FILE]
         Keep the conversation going until Gemini's crossfeed-final answer: each finished request
-        is run and staged, and the Crossfeed Studio extension reloads the chat, checks the
-        composer and presses Run once. Pauses (exit 2) instead of guessing when anything is uncertain.
+        is run, and the Crossfeed Chat extension types the results into the chat's empty composer
+        and presses Run once. Never writes Drive. Pauses (exit 2) instead of guessing when anything is uncertain.
   studio token
-        Print the token to paste into the Crossfeed Studio extension's options.
+        Print the token for the Crossfeed Chat extension's popup (not needed when it is paired with the local server).
   All Drive commands accept --gws-config DIR to use a separate gws sign-in (the AI Studio account).`;
 
 export interface StudioIO { log: (message: string) => void; runner?: Runner; signal?: AbortSignal; sleep?: (ms: number) => Promise<void> }
@@ -124,8 +125,10 @@ async function watchMain(flags: WatchFlags, directory: string, runner: Runner, i
   const sleep = io.sleep ?? (ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); io.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); }));
   watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns,
     log: event => io.log(JSON.stringify(event)) });
-  server = await serveWatch(watch, extensionToken(directory), port);
-  io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'In the Crossfeed Studio extension, allow this chat; it continues the chat after each staged step.' }));
+  // A Crossfeed Chat extension paired with the local server in the same state folder needs no token; pairings are re-read on each request, so a revoke applies at once.
+  const pairings = path.dirname(directory);
+  server = await serveWatch(watch, extensionToken(directory), port, (secret, origin) => { try { return new Pairing(pairings).authenticate(secret, origin); } catch { return false; } });
+  io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'Open the chat in AI Studio and allow it from the Crossfeed Chat toolbar icon; it continues the chat after each staged step.' }));
   let result: string = 'waiting', failures = 0;
     while (!io.signal?.aborted) {
       try { result = await watch.tick(); failures = 0; }

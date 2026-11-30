@@ -1,6 +1,6 @@
 // AI Studio bridge, phase 3: keep one AI Studio conversation going. The watcher reads the
 // conversation from Drive (it never writes it), runs each request as `studio step` does, and offers
-// the results message to the Crossfeed Studio browser extension, which types it into the empty
+// the results message to the Crossfeed Chat browser extension, which types it into the empty
 // composer of a chat you allowed and presses Run once. An offer is bound to the exact conversation
 // it answers, is handed out once, and is checked against Drive again right before Run.
 import fs from 'node:fs';
@@ -178,7 +178,7 @@ export class StudioWatch {
     const current = this.current;
     check(!this.paused && current && current.id === id && current.state === 'claimed' && this.options.now() - current.claimed_at! <= this.options.claimTimeoutMs, 'Not authorized', 409, `studio_${phase}`);
     // Run is authorized only after the check before writing: an extension that skips it is out of date.
-    if (phase === 'authorize' && current.verified_at === undefined) this.pause('the extension asked to press Run without the check before writing; update the Crossfeed Studio extension');
+    if (phase === 'authorize' && current.verified_at === undefined) this.pause('the extension asked to press Run without the check before writing; update and reload the Crossfeed Chat extension');
     else if (!this.fresh(current, phase === 'authorize')) this.pause('the conversation changed on Drive after the message was prepared, or Drive could not be checked; nothing was submitted');
     check(!this.paused, 'Not authorized: the conversation changed', 409, `studio_${phase}`);
     return current;
@@ -207,13 +207,22 @@ export class StudioWatch {
 }
 
 /** Local HTTP endpoint for the extension: 127.0.0.1 only, bearer token, no CORS, Host checked against DNS rebinding. */
-export function serveWatch(watch: StudioWatch, token: string, port: number) {
+/**
+ * The extension endpoint. It accepts the watcher's own token, or (when `paired` is given) the credential of a Crossfeed Chat
+ * extension paired with the local server, sent from that extension's own origin. Any web page origin is refused.
+ */
+export function serveWatch(watch: StudioWatch, token: string, port: number, paired?: (secret: string, origin: string) => boolean) {
   const expected = Buffer.from(`Bearer ${token}`);
   const server = http.createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {
     const send = (status: number, body: unknown) => { response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(body)); };
     const host = request.headers.host ?? '';
-    const auth = Buffer.from(String(request.headers.authorization ?? ''));
-    if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(host) || auth.length !== expected.length || !timingSafeEqual(auth, expected)) return send(401, { error: 'unauthorized' });
+    const header = String(request.headers.authorization ?? ''), auth = Buffer.from(header);
+    const origin = request.headers.origin;
+    const extension = typeof origin === 'string' && /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+    if (origin !== undefined && !extension) return send(403, { error: 'forbidden' });
+    const own = auth.length === expected.length && timingSafeEqual(auth, expected);
+    const viaPairing = !own && extension && !!paired && /^Bearer [A-Za-z0-9_-]{43}$/.test(header) && paired(header.slice(7), origin as string);
+    if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(host) || !(own || viaPairing)) return send(401, { error: 'unauthorized' });
     const url = new URL(request.url ?? '/', `http://${host}`);
     if (request.method === 'GET' && url.pathname === '/studio/next') return send(200, watch.next());
     if (request.method !== 'POST' || !['/studio/claim', '/studio/verify', '/studio/authorize', '/studio/report'].includes(url.pathname)) return send(404, { error: 'not_found' });

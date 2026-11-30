@@ -17,7 +17,7 @@ const execute = (plan: Parameters<typeof executeBrowser>[0], source: string, dep
   executeBrowser(plan, source, {...deps, platform: 'linux'});
 
 const ASSETS = ['manifest.json', 'background.js', 'pairing.js', 'wake-window.js', 'prefill-model.js',
-  'wake-window.html', 'core.js', 'page.js', 'options.js', 'options.html',
+  'wake-window.html', 'core.js', 'page.js', 'options.js', 'options.html', 'studio.js', 'popup.js', 'popup.html',
   'icons/icon-16.png', 'icons/icon-32.png', 'icons/icon-48.png', 'icons/icon-128.png', 'icons/favicon.svg'];
 
 function fixture(t: { after(fn: () => void): void }) {

@@ -3,12 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { DriveSource, PROMPT_MIME } from '../src/studio-drive.ts';
 import { StudioWatch, extensionToken, serveWatch } from '../src/studio-watch.ts';
 import { studioMain } from '../src/studio-cli.ts';
+import { makeStudio, promptOf, STUDIO_URL } from '../extension/studio.ts';
 
 const TASK = 'cf-Watch1234', ID = 'prompt_ABCDEFGHIJ';
 const sha = (text: string) => createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
@@ -205,139 +205,6 @@ test('the watcher waits for AI Studio to finish saving before it reads', async t
   assert.equal(await watch.tick(), 'waiting'); assert.equal(watch.current!.request, 'r1');
 });
 
-// ---- The extension: the real background worker and controller, a fake page and chrome, and a real watcher endpoint.
-function page(options: { composer?: string; generating?: boolean; attachment?: boolean } = {}) {
-  const clicks: string[] = [];
-  const state = { generating: !!options.generating, attachment: !!options.attachment, focusStolen: false };
-  const box = { querySelector: () => state.attachment ? {} : null };
-  const composer = { value: options.composer ?? '', getAttribute: (name: string) => name === 'aria-label' ? 'Enter a prompt' : null, closest: () => box };
-  const run = { disabled: false, get textContent() { return state.generating ? 'progress_activity Stop' : 'Run keyboard_return'; }, getAttribute: (name: string) => name === 'aria-label' && !state.generating ? 'Run' : null,
-    click() { clicks.push('run'); state.generating = true; composer.value = ''; } };
-  const settings = { disabled: false, textContent: 'Run settings', getAttribute: () => null, click() { clicks.push('settings'); } };
-  const doc = { querySelector: (selector: string) => selector.startsWith('textarea[aria-label="Enter a prompt"]') ? composer : null, querySelectorAll: (selector: string) => selector === 'button' ? [settings, run] : [composer] };
-  return { doc, composer, clicks, state };
-}
-function load(file: string, context: Record<string, any>) {
-  vm.runInNewContext(fs.readFileSync(new URL(`../extension-studio/${file}`, import.meta.url), 'utf8'), context);
-  return context;
-}
-async function extension(t: import('node:test').TestContext) {
-  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
-  const port = 46000 + Math.floor(Math.random() * 3000);
-  const server = await serveWatch(watch, extensionToken(f.directory), port); t.after(() => new Promise(resolve => server.close(resolve)));
-  const local: Record<string, any> = { url: `http://127.0.0.1:${port}`, token: extensionToken(f.directory), registered: [ID] };
-  const session: Record<string, any> = {};
-  const open = new Set<number>([1, 2]);
-  const area = (store: Record<string, any>) => ({
-    get: async (keys: string[]) => Object.fromEntries(keys.filter(key => key in store).map(key => [key, structuredClone(store[key])])),
-    set: async (values: Record<string, any>) => { Object.assign(store, structuredClone(values)); },
-    remove: async (key: string) => { delete store[key]; },
-  });
-  let listener: any;
-  const chrome = {
-    runtime: { id: 'ext', getURL: (p: string) => `chrome-extension://ext/${p}`, onMessage: { addListener: (fn: any) => { listener = fn; } } },
-    tabs: { onRemoved: { addListener: () => {} }, get: async (id: number) => { if (!open.has(id)) throw new Error('No tab'); return { id }; } },
-    storage: { local: area(local), session: area(session) },
-  };
-  // A fetch that can be held, to land a revoke while the watcher is being asked.
-  let gate: Promise<void> | null = null, gated = '/studio/authorize';
-  const slowFetch = async (...args: Parameters<typeof fetch>) => { if (gate && String(args[0]).endsWith(gated)) await gate; return fetch(...args); };
-  load('background.js', { chrome, fetch: slowFetch, Date, Promise, JSON, Object, Error });
-  const studio = load('controller.js', {}).CrossfeedStudio;
-  const tab = (id: number, view: ReturnType<typeof page>, before?: (message: any) => void) => {
-    let clock = 0;
-    const env = {
-      doc: view.doc, location: { pathname: `/u/6/prompts/${ID}` }, now: () => clock, sleep: async (ms: number) => { clock += ms; },
-      insert: (element: any, text: string) => { if (view.state.focusStolen) return false; element.value = text; return true; }, sha256: async (text: string) => sha(text),
-      send: (message: any) => { before?.(message); return new Promise(resolve => { const sync = listener(message, { id: 'ext', url: `https://aistudio.google.com/u/6/prompts/${ID}`, tab: { id } }, resolve); if (sync === false) resolve(null); }); },
-    };
-    return { env };
-  };
-  const self = (message: any) => new Promise(resolve => listener(message, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
-  return { f, watch, local, session, open, studio, tab, self, hold: (value: Promise<void> | null, route = '/studio/authorize') => { gate = value; gated = route; } };
-}
-async function staged(x: Awaited<ReturnType<typeof extension>>) {
-  x.f.fake.say('user', 'Go'); x.f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
-  await x.watch.tick();
-  return x.watch.current!.message;
-}
-
-test('the extension claims, writes into the empty composer and presses Run exactly once', async t => {
-  const x = await extension(t); const message = await staged(x);
-  const view = page(); const one = x.tab(1, view);
-  let typed = '';
-  const watched = x.tab(1, view, msg => { if (msg.type === 'permit') typed = view.composer.value; });
-  assert.equal(await x.studio.cycle(watched.env), 'submitted');
-  assert.equal(typed, message);
-  assert.deepEqual(view.clicks, ['run']); assert.equal(x.session.inflight, undefined); assert.equal(x.watch.current!.state, 'submitted');
-  assert.equal(await x.studio.cycle(one.env), 'idle'); assert.deepEqual(view.clicks, ['run']);
-  assert.equal(x.f.fake.state.updates, 0);
-});
-
-test('two tabs of one chat get one claim and one click', async t => {
-  const x = await extension(t); await staged(x);
-  const a = page(), b = page();
-  const [ra, rb] = await Promise.all([x.studio.cycle(x.tab(1, a).env), x.studio.cycle(x.tab(2, b).env)]);
-  assert.deepEqual([ra, rb].sort(), ['claim_refused', 'submitted']);
-  assert.deepEqual([...a.clicks, ...b.clicks], ['run']);
-});
-
-test('the extension never takes a draft, an attachment, a generating chat or a revoked chat', async t => {
-  const x = await extension(t); await staged(x);
-  const typing = page({ composer: 'my own question' });
-  assert.equal(await x.studio.cycle(x.tab(1, typing).env), 'draft_present'); assert.equal(typing.composer.value, 'my own question');
-  assert.equal(await x.studio.cycle(x.tab(1, page({ attachment: true })).env), 'draft_present');
-  assert.equal(await x.studio.cycle(x.tab(1, page({ generating: true })).env), 'busy');
-  await x.self({ type: 'unregister', prompt: ID });
-  assert.equal(await x.studio.cycle(x.tab(1, page()).env), 'not_registered');
-  assert.equal(x.watch.current!.state, 'ready');
-
-  // A person starts typing between the claim and the write: left alone, and the watcher pauses.
-  await x.self({ type: 'register', prompt: ID });
-  const late = page();
-  const tl = x.tab(1, late, msg => { if (msg.type === 'claim') late.composer.value = 'wait, one more thing'; });
-  assert.equal(await x.studio.cycle(tl.env), 'failed');
-  assert.equal(late.composer.value, 'wait, one more thing'); assert.deepEqual(late.clicks, []);
-  assert.match(x.watch.paused!, /changed before Crossfeed wrote/);
-});
-
-test('a revoke during authorization, a refused permit or a reload mid-flight stops the click and clears what Crossfeed typed', async t => {
-  const x = await extension(t); await staged(x);
-  const view = page();
-  let release!: () => void;
-  x.hold(new Promise<void>(resolve => { release = resolve; }));
-  const one = x.tab(1, view, msg => { if (msg.type === 'permit') setTimeout(async () => { await x.self({ type: 'unregister', prompt: ID }); release(); }, 20); });
-  assert.equal(await x.studio.cycle(one.env), 'failed'); assert.deepEqual(view.clicks, []);
-  assert.equal(view.composer.value, '');
-  assert.match(x.watch.paused!, /no permit/);
-  x.hold(null);
-
-  const y = await extension(t); await staged(y);
-  const late = page();
-  y.watch.options.claimTimeoutMs = -1; // the watcher already gave up on this claim
-  assert.equal(await y.studio.cycle(y.tab(1, late).env), 'failed'); assert.deepEqual(late.clicks, []); assert.equal(late.composer.value, '');
-
-  // The page reloaded while it held the message: reported as unknown, never retried.
-  const z = await extension(t); await staged(z);
-  const offer = z.watch.next().continuation!;
-  z.session.inflight = { id: offer.id, tab: 1, prompt: ID, sha256: offer.sha256, phase: 'permitted' };
-  z.watch.claim(offer.id);
-  const again = page();
-  assert.equal(await z.studio.cycle(z.tab(1, again).env), 'failed'); assert.deepEqual(again.clicks, []);
-  assert.match(z.watch.paused!, /reloaded/);
-});
-
-test('a message held by a tab that no longer exists is reported, not left blocking every tab', async t => {
-  const x = await extension(t); await staged(x);
-  const offer = x.watch.next().continuation!;
-  x.watch.claim(offer.id);
-  x.session.inflight = { id: offer.id, tab: 9, prompt: ID, sha256: offer.sha256, phase: 'claimed' };
-  const view = page();
-  assert.notEqual(await x.studio.cycle(x.tab(1, view).env), 'other_inflight');
-  assert.equal(x.session.inflight, undefined); assert.deepEqual(view.clicks, []);
-  assert.match(x.watch.paused!, /tab holding the message closed/);
-});
-
 test('studio watch runs to the final answer through the CLI and stops cleanly', async t => {
   const f = fixture(t);
   f.fake.say('user', 'Go'); f.fake.say('model', block('Nothing to read.', 'crossfeed-final'));
@@ -378,34 +245,6 @@ test('a paused watch exits 2, and a failed start releases the lock', async t => 
   assert.equal(fs.existsSync(path.join(f.directory, 'studio.lock')), false);
 });
 
-test('review 3: the extension never submits a matching draft, never writes where focus is not, and needs one composer', async t => {
-  const x = await extension(t); const message = await staged(x);
-  // A person's text identical to the message is still theirs.
-  const same = page({ composer: message });
-  assert.equal(await x.studio.cycle(x.tab(1, same).env), 'draft_present'); assert.deepEqual(same.clicks, []);
-  // Two composers on the page: nothing is chosen.
-  const twin = page(); const doc = twin.doc as any; const all = doc.querySelectorAll;
-  doc.querySelectorAll = (selector: string) => selector === 'button' ? all(selector) : [twin.composer, { ...twin.composer }];
-  assert.equal(await x.studio.cycle(x.tab(1, twin).env), 'no_composer');
-  assert.equal(x.watch.current!.state, 'ready');
-  // Focus moved elsewhere: nothing is written, nothing pressed, and the watcher pauses.
-  const stolen = page(); stolen.state.focusStolen = true;
-  assert.equal(await x.studio.cycle(x.tab(1, stolen).env), 'failed');
-  assert.equal(stolen.composer.value, ''); assert.deepEqual(stolen.clicks, []);
-  assert.match(x.watch.paused!, /could not be focused/);
-});
-
-test('review 3: a chat revoked while the watcher hands out the message never receives it', async t => {
-  const x = await extension(t); await staged(x);
-  let release!: () => void;
-  x.hold(new Promise<void>(resolve => { release = resolve; }), '/studio/claim');
-  const view = page();
-  const one = x.tab(1, view, msg => { if (msg.type === 'claim') setTimeout(async () => { await x.self({ type: 'unregister', prompt: ID }); release(); }, 20); });
-  assert.equal(await x.studio.cycle(one.env), 'claim_refused');
-  assert.equal(view.composer.value, ''); assert.equal(x.session.inflight, undefined);
-  assert.match(x.watch.paused!, /revoked/);
-});
-
 test('review 3: results never move to an edited conversation, and a manual delivery is never repeated', async t => {
   const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
   f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
@@ -425,26 +264,6 @@ test('review 3: results never move to an edited conversation, and a manual deliv
   // Rewound to before the manual submission: the same message is not offered a second time.
   g.fake.save(data => { data.chunkedPrompt.chunks.pop(); });
   assert.equal(await other.tick(), 'paused'); assert.match(other.paused!, /already sent/);
-});
-
-test('review 4: Drive is read again once Run is ready; a submission meanwhile stops the click', async t => {
-  const x = await extension(t); const message = await staged(x);
-  const view = page();
-  const one = x.tab(1, view, msg => { if (msg.type === 'permit') x.f.fake.save(userTurn('a question sent from another tab')); });
-  assert.equal(await x.studio.cycle(one.env), 'failed');
-  assert.deepEqual(view.clicks, []); assert.equal(view.composer.value, '');
-  assert.match(x.watch.paused!, /changed on Drive/);
-  assert.notEqual(message, '');
-  // Two Run buttons found by different rules: nothing is pressed.
-  const y = await extension(t); await staged(y);
-  const twin = page(); const doc = twin.doc as any; const all = doc.querySelectorAll;
-  doc.querySelectorAll = (selector: string) => selector === 'button' ? [...all(selector), { disabled: false, textContent: 'Run', getAttribute: () => null, click() { twin.clicks.push('other'); } }] : all(selector);
-  assert.equal(await y.studio.cycle(y.tab(1, twin).env), 'failed'); assert.deepEqual(twin.clicks, []); assert.equal(twin.composer.value, '');
-  // A second textarea that only the fallback rule recognises makes the composer ambiguous.
-  const z = await extension(t); await staged(z);
-  const pair = page(); const pdoc = pair.doc as any; const pall = pdoc.querySelectorAll;
-  pdoc.querySelectorAll = (selector: string) => selector === 'textarea' ? [pair.composer, { value: '', getAttribute: (name: string) => name === 'placeholder' ? 'Type a prompt' : null }] : pall(selector);
-  assert.equal(await z.studio.cycle(z.tab(1, pair).env), 'no_composer');
 });
 
 test('review 4: a delivered message is never offered again, whatever is edited or rewound', async t => {
@@ -518,7 +337,7 @@ test('review 5: a step staged by hand while the watcher was stopped is never off
   g.fake.say('user', 'Go'); g.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'list' }] }));
   await watch.tick();
   const offer = watch.next().continuation!; watch.claim(offer.id);
-  assert.throws(() => watch.authorize(offer.id), /Not authorized/); assert.match(watch.paused!, /update the Crossfeed Studio extension/);
+  assert.throws(() => watch.authorize(offer.id), /Not authorized/); assert.match(watch.paused!, /update and reload the Crossfeed Chat extension/);
 
   // A draft saved from another tab that equals the message is not an empty composer.
   const h = fixture(t); const other = h.make(); t.after(() => other.close());
@@ -563,4 +382,151 @@ test('review 6: results staged by hand in one chat do not block identical result
   const watch = f.make(); t.after(() => watch.close());
   assert.equal(await watch.tick(), 'waiting');
   assert.equal(watch.current!.message, staged); assert.equal(watch.next().state, 'ready');
+});
+
+// ---- The Crossfeed Chat extension's AI Studio side: extension/studio.ts with a fake chrome and page, against a real watcher endpoint.
+function page(options: { composer?: string; generating?: boolean; attachment?: boolean; prompt?: string } = {}) {
+  const clicks: string[] = [];
+  const state = { generating: !!options.generating, attachment: !!options.attachment, focusStolen: false, extraRun: false, extraComposer: false, closed: false };
+  const doc: any = { activeElement: null as any };
+  const box = { querySelector: () => state.attachment ? {} : null };
+  const composer: any = { value: options.composer ?? '', selectionStart: 0, selectionEnd: 0, closest: () => box, dispatchEvent: () => true,
+    getAttribute: (name: string) => name === 'aria-label' ? 'Enter a prompt' : null,
+    focus() { if (!state.focusStolen) doc.activeElement = composer; }, select() { composer.selectionStart = 0; composer.selectionEnd = composer.value.length; } };
+  const run = { get disabled() { return false; }, get textContent() { return state.generating ? 'progress_activity Stop' : 'Run keyboard_return'; },
+    getAttribute: (name: string) => name === 'aria-label' && !state.generating ? 'Run' : null, click() { clicks.push('run'); state.generating = true; composer.value = ''; } };
+  const other = { disabled: false, textContent: 'Run', getAttribute: () => null, click() { clicks.push('other'); } };
+  const settings = { disabled: false, textContent: 'Run settings', getAttribute: () => null, click() { clicks.push('settings'); } };
+  const twin = { value: '', getAttribute: (name: string) => name === 'placeholder' ? 'Type a prompt' : null };
+  doc.querySelectorAll = (selector: string) => selector === 'button' ? [settings, run, ...(state.extraRun ? [other] : [])]
+    : selector === 'textarea' ? [composer, ...(state.extraComposer ? [twin] : [])] : selector.startsWith('textarea[aria-label="Enter a prompt"]') ? [composer] : [];
+  doc.execCommand = (command: string, _: boolean, text: string) => {
+    if (doc.activeElement !== composer) return false;
+    composer.value = command === 'delete' ? '' : text; return true;
+  };
+  const url = `https://aistudio.google.com/u/6/prompts/${options.prompt ?? ID}`;
+  return { doc, composer, clicks, state, url };
+}
+async function extension(t: import('node:test').TestContext, options: { hold?: (route: string) => Promise<void> | void } = {}) {
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  const port = 46000 + Math.floor(Math.random() * 3000);
+  const server = await serveWatch(watch, extensionToken(f.directory), port); t.after(() => new Promise(resolve => server.close(resolve)));
+  const local: Record<string, any> = { studioURL: `http://127.0.0.1:${port}`, studioToken: extensionToken(f.directory), studioAllowed: [ID] };
+  const session: Record<string, any> = {};
+  const area = (store: Record<string, any>) => ({
+    get: async (keys: string[]) => Object.fromEntries(keys.filter(key => key in store).map(key => [key, structuredClone(store[key])])),
+    set: async (values: Record<string, any>) => { Object.assign(store, structuredClone(values)); },
+    remove: async (key: string) => { delete store[key]; },
+  });
+  const tabs = new Map<number, ReturnType<typeof page>>();
+  const calls: string[] = [];
+  const browser = {
+    storage: { local: area(local), session: area(session) },
+    tabs: { query: async () => [...tabs].map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
+    scripting: { executeScript: async ({ target, func, args }: any) => {
+      const view = tabs.get(target.tabId);
+      calls.push(args[0]);
+      if (!view || view.state.closed) throw new Error('No tab with id');
+      const saved = { document: (globalThis as any).document, location: (globalThis as any).location };
+      Object.assign(globalThis, { document: view.doc, location: new URL(view.url) });
+      try { return [{ result: func(...args) }]; } finally { Object.assign(globalThis, saved); }
+    } },
+  };
+  const fetcher = async (url: string, init: any) => { await options.hold?.(new URL(url).pathname); return fetch(url, init) as any; };
+  const studio = makeStudio(browser as any, fetcher, async () => {});
+  const staged = async () => {
+    f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
+    await watch.tick();
+    return watch.current!.message;
+  };
+  return { f, watch, local, session, tabs, calls, studio, staged };
+}
+
+test('the extension writes into the one empty composer and presses Run exactly once', async t => {
+  const x = await extension(t); const message = await x.staged();
+  const view = page(); x.tabs.set(1, view);
+  let typed = '';
+  const realWrite = x.calls.push.bind(x.calls);
+  x.calls.push = (...items: string[]) => { if (items[0] === 'press') typed = view.composer.value; return realWrite(...items); };
+  assert.equal(await x.studio.tick(), 'submitted');
+  assert.equal(typed, message);
+  assert.deepEqual(view.clicks, ['run']); assert.equal(x.session.studioInflight, undefined); assert.equal(x.watch.current!.state, 'submitted');
+  assert.equal(await x.studio.tick(), 'idle'); assert.deepEqual(view.clicks, ['run']);
+  assert.equal(x.f.fake.state.updates, 0);
+  assert.equal(promptOf(view.url), ID); assert.equal(promptOf('https://aistudio.google.com/prompts/new_chat'), null); assert.equal(STUDIO_URL, 'http://127.0.0.1:4329');
+});
+
+test('the extension leaves a chat alone: two tabs, a draft, an attachment, generating, not allowed, two composers', async t => {
+  const x = await extension(t); const message = await x.staged();
+  x.tabs.set(1, page()); x.tabs.set(2, page());
+  assert.equal(await x.studio.tick(), 'several_tabs');
+  x.tabs.delete(2);
+  for (const [view, word] of [[page({ composer: 'my own question' }), 'draft_present'], [page({ composer: message }), 'draft_present'], [page({ attachment: true }), 'draft_present'],
+    [page({ generating: true }), 'busy']] as const) {
+    x.tabs.set(1, view);
+    assert.equal(await x.studio.tick(), word); assert.deepEqual(view.clicks, []);
+  }
+  assert.equal(x.tabs.get(1)!.composer.value, '');
+  const twins = page(); twins.state.extraComposer = true; x.tabs.set(1, twins);
+  assert.equal(await x.studio.tick(), 'no_composer');
+  x.tabs.set(1, page({ prompt: 'another_chat_123' }));
+  assert.equal(await x.studio.tick(), 'no_tab');
+  x.tabs.set(1, page());
+  await x.studio.control({ op: 'stop', prompt: ID });
+  assert.equal(await x.studio.tick(), 'not_allowed');
+  assert.equal(x.watch.current!.state, 'ready'); assert.equal(x.watch.paused, null);
+});
+
+test('a moved focus, a second Run button, a closed tab or a restart mid-flight stops the click and pauses the watcher', async t => {
+  const cases: [string, (x: Awaited<ReturnType<typeof extension>>, view: ReturnType<typeof page>) => void, RegExp][] = [
+    ['focus', (_, view) => { view.state.focusStolen = true; }, /could not be focused/],
+    ['second run', (x, view) => { const push = x.calls.push.bind(x.calls); x.calls.push = (...items: string[]) => { if (items[0] === 'press') view.state.extraRun = true; return push(...items); }; }, /right before Run/],
+    ['closed', (x, view) => { const push = x.calls.push.bind(x.calls); x.calls.push = (...items: string[]) => { if (items[0] === 'press') view.state.closed = true; return push(...items); }; }, /closed or reloaded/],
+  ];
+  for (const [name, arrange, reason] of cases) {
+    const x = await extension(t); await x.staged();
+    const view = page(); x.tabs.set(1, view); arrange(x, view);
+    assert.equal(await x.studio.tick(), 'failed', name);
+    assert.deepEqual(view.clicks, [], name);
+    if (name !== 'closed') assert.equal(view.composer.value, '', name);
+    assert.match(x.watch.paused!, reason, name);
+  }
+  const y = await extension(t); await y.staged();
+  const offer = y.watch.next().continuation!; y.watch.claim(offer.id);
+  y.session.studioInflight = { id: offer.id, tab: 1, prompt: ID, sha256: offer.sha256, phase: 'permitted', at: 0 };
+  const view = page(); y.tabs.set(1, view);
+  assert.equal(await y.studio.tick(), 'failed'); assert.deepEqual(view.clicks, []);
+  assert.match(y.watch.paused!, /restarted/);
+});
+
+test('stopping the chat during the hand-out or the permit, or a submission meanwhile, means no click', async t => {
+  for (const route of ['/studio/claim', '/studio/authorize']) {
+    let x!: Awaited<ReturnType<typeof extension>>;
+    x = await extension(t, { hold: async at => { if (at === route) await x.studio.control({ op: 'stop', prompt: ID }); } });
+    await x.staged();
+    const view = page(); x.tabs.set(1, view);
+    assert.equal(await x.studio.tick(), 'failed', route);
+    assert.deepEqual(view.clicks, [], route); assert.equal(view.composer.value, '', route);
+    assert.match(x.watch.paused!, /revoked|no longer allowed/, route);
+  }
+  let y!: Awaited<ReturnType<typeof extension>>;
+  y = await extension(t, { hold: at => { if (at === '/studio/authorize') y.f.fake.save(userTurn('a question sent from another tab')); } });
+  await y.staged();
+  const view = page(); y.tabs.set(1, view);
+  assert.equal(await y.studio.tick(), 'failed');
+  assert.deepEqual(view.clicks, []); assert.equal(view.composer.value, '');
+  assert.match(y.watch.paused!, /changed on Drive/);
+});
+
+test('the watcher accepts a paired Crossfeed Chat extension without a token, and refuses web pages', async t => {
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  const port = 45000 + Math.floor(Math.random() * 900);
+  const secret = 'k'.repeat(43), origin = `chrome-extension://${'a'.repeat(32)}`;
+  const server = await serveWatch(watch, extensionToken(f.directory), port, (key, from) => key === secret && from === origin); t.after(() => new Promise(resolve => server.close(resolve)));
+  const call = (headers: Record<string, string>) => fetch(`http://127.0.0.1:${port}/studio/next`, { headers });
+  assert.equal((await call({ Authorization: `Bearer ${secret}`, Origin: origin })).status, 200);
+  assert.equal((await call({ Authorization: `Bearer ${secret}`, Origin: `chrome-extension://${'b'.repeat(32)}` })).status, 401);
+  assert.equal((await call({ Authorization: `Bearer ${secret}` })).status, 401);
+  assert.equal((await call({ Authorization: `Bearer ${extensionToken(f.directory)}`, Origin: 'https://aistudio.google.com' })).status, 403);
+  assert.equal((await call({ Authorization: `Bearer ${extensionToken(f.directory)}` })).status, 200);
 });

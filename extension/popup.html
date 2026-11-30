@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Crossfeed Chat</title>
+<style>body{font:13px system-ui,sans-serif;width:300px;margin:12px}button{font:inherit;padding:4px 10px}p{margin:8px 0}small{color:#555}input{width:100%;box-sizing:border-box}</style>
+<h1 style="font-size:15px;margin:0 0 8px">Google AI Studio</h1>
+<p id="chat">Open an AI Studio chat to allow it.</p>
+<p><button id="toggle" hidden></button></p>
+<p id="watcher"><small>Checking the watcher…</small></p>
+<details><summary><small>Watcher token</small></summary>
+<p><small>Needed only when this extension is not paired with the local Crossfeed Chat server: paste the output of <code>crossfeed-chat studio token</code>.</small></p>
+<form id="token"><input id="value" type="password" autocomplete="off" spellcheck="false"><p><button type="submit">Save</button></p></form></details>
+<script type="module" src="popup.js"></script></html>

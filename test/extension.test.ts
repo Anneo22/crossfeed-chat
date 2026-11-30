@@ -41,10 +41,12 @@ test('tickets bind an unexpired nonce, model row, level and exact wake semantics
   }
 });
 
-test('manifest has only loopback and ChatGPT hosts, no messaging or content-script bridge', async () => {
+test('manifest has only loopback, ChatGPT and AI Studio hosts, no messaging or content-script bridge', async () => {
   const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
   assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'scripting', 'tabs', 'tabGroups', 'debugger']);
-  assert.deepEqual(manifest.host_permissions, ['http://127.0.0.1/*', 'https://chatgpt.com/*']);
+  // AI Studio is driven from the background like ChatGPT: still no content script and nothing a page can message.
+  assert.deepEqual(manifest.host_permissions, ['http://127.0.0.1/*', 'https://chatgpt.com/*', 'https://aistudio.google.com/*']);
+  assert.equal(manifest.action.default_popup, 'popup.html');
   for (const key of ['externally_connectable', 'content_scripts', 'web_accessible_resources']) assert.equal(manifest[key], undefined);
 });
 

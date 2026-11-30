@@ -1,0 +1,194 @@
+// Continues the Google AI Studio chats you allow, for `crossfeed-chat studio watch`.
+// The background is the only actor: it asks the local watcher for the next message, then runs
+// short, self-contained checks in the one AI Studio tab showing that chat (no content script,
+// no messages from pages). It writes only into an empty composer, needs two Drive-checked
+// permits from the watcher (before writing, and once Run is ready), presses Run once and reports.
+// Anything unexpected is reported as failed, which pauses the watcher.
+
+export interface StudioTab { id?: number; url?: string }
+export interface StudioArea {
+  get(keys: string[]): Promise<Record<string, unknown>>;
+  set(values: Record<string, unknown>): Promise<unknown>;
+  remove(key: string): Promise<unknown>;
+}
+export interface StudioBrowser {
+  storage: { local: StudioArea; session: StudioArea };
+  tabs: { query(filter: { url: string }): Promise<StudioTab[]>; get(id: number): Promise<StudioTab> };
+  scripting: { executeScript(options: { target: { tabId: number }; func: (...args: any[]) => unknown; args: unknown[] }): Promise<{ result?: unknown }[]> };
+}
+type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; cache: 'no-store'; credentials: 'omit'; redirect: 'error'; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+interface Offer { id: string; prompt: string; sha256: string }
+interface Inflight { id: string; tab: number; prompt: string; sha256: string; phase: 'claimed' | 'permitted'; at: number }
+interface Page { prompt: string | null; composer: 'none' | 'many' | 'one'; empty: boolean; same: boolean; attachments: boolean; busy: boolean; run: 'none' | 'many' | 'ready' | 'disabled' }
+
+export const STUDIO_URL = 'http://127.0.0.1:4329';
+const PROMPT = /^https:\/\/aistudio\.google\.com\/(?:u\/\d+\/)?prompts\/([A-Za-z0-9_-]{10,128})(?:[/?#]|$)/;
+export const promptOf = (url: string | undefined) => { const match = PROMPT.exec(url ?? ''); return match && match[1] !== 'new_chat' ? match[1] : null; };
+
+/**
+ * Runs inside the AI Studio tab. It must stay self-contained: Chrome serializes it.
+ * `inspect` only reads; `write` fills an empty composer; `press` checks everything once more and clicks Run in the same step;
+ * `clear` removes the message it wrote, and nothing else.
+ */
+export function studioPage(action: 'inspect' | 'write' | 'press' | 'clear', expected: string | null, message: string): unknown {
+  const label = (element: Element) => String(element.getAttribute('aria-label') || element.textContent || '').replace(/\s+/g, ' ').trim();
+  const only = <T>(list: T[]): T | 'none' | 'many' => { const unique = [...new Set(list)]; return unique.length === 1 ? unique[0] : unique.length ? 'many' : 'none'; };
+  const composer = only<HTMLTextAreaElement>([
+    ...['textarea[aria-label="Enter a prompt"]', 'ms-prompt-input-wrapper textarea', 'ms-chunk-input textarea'].flatMap(selector => [...document.querySelectorAll<HTMLTextAreaElement>(selector)]),
+    ...[...document.querySelectorAll<HTMLTextAreaElement>('textarea')].filter(area => /prompt/i.test(String(area.getAttribute('placeholder') || area.getAttribute('aria-label') || ''))),
+  ]);
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>('button')];
+  const run = only(buttons.filter(button => button.getAttribute('aria-label') === 'Run' || (/^Run(\s|$)/.test(label(button)) && !/settings/i.test(label(button)))));
+  const busy = buttons.some(button => /(^|\s)Stop$/.test(label(button)) || /Cancel generation/i.test(label(button)));
+  const box = typeof composer === 'object' && composer.closest ? composer.closest('ms-prompt-input-wrapper, ms-chunk-input, form') : null;
+  const attachments = !!(box && box.querySelector('img, video, audio, ms-media-chip, ms-file-chip, [class*="attachment"], [class*="file-chip"], [class*="media-chip"]'));
+  const match = /\/prompts\/([A-Za-z0-9_-]{10,128})(?:[/?#]|$)/.exec(location.pathname);
+  const prompt = match && match[1] !== 'new_chat' ? match[1] : null;
+  const page = { prompt, composer: typeof composer === 'object' ? 'one' : composer, empty: typeof composer === 'object' && composer.value === '',
+    same: typeof composer === 'object' && composer.value === message, attachments, busy,
+    run: typeof run === 'object' ? (run.disabled ? 'disabled' : 'ready') : run };
+  if (action === 'inspect') return page;
+  if (typeof composer !== 'object' || prompt !== expected || busy || attachments) return { ok: false, page };
+  const fill = (text: string) => {
+    composer.focus();
+    if (document.activeElement !== composer) return false;
+    composer.select();
+    if (composer.selectionStart !== 0 || composer.selectionEnd !== composer.value.length) return false;
+    const typed = text === '' ? document.execCommand('delete') : document.execCommand('insertText', false, text);
+    if (!typed || composer.value !== text) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, text);
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return composer.value === text;
+  };
+  if (action === 'write') return { ok: composer.value === '' && fill(message), page };
+  if (action === 'clear') return { ok: composer.value === message && fill(''), page };
+  // press: one composer holding exactly the message, nothing generating, one enabled Run, in this very step.
+  if (composer.value !== message || typeof run !== 'object' || run.disabled) return { ok: false, page };
+  run.click();
+  return { ok: true, page };
+}
+
+export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unknown as Fetch, pause: (ms: number) => Promise<unknown> = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  sha256: (text: string) => Promise<string> = async text => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(byte => byte.toString(16).padStart(2, '0')).join('')) {
+  const local = async () => {
+    const stored = await browser.storage.local.get(['studioURL', 'studioToken', 'studioAllowed', 'key']);
+    return { url: typeof stored.studioURL === 'string' && /^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(stored.studioURL) ? stored.studioURL : STUDIO_URL,
+      // The watcher accepts its own token, or this extension's pairing with the local Crossfeed server.
+      secret: typeof stored.studioToken === 'string' && stored.studioToken ? stored.studioToken : typeof stored.key === 'string' ? stored.key : '',
+      allowed: Array.isArray(stored.studioAllowed) ? stored.studioAllowed.filter((id): id is string => typeof id === 'string') : [] };
+  };
+  const allowed = async (prompt: string) => (await local()).allowed.includes(prompt);
+  async function watcher(route: string, body?: Record<string, unknown>) {
+    const { url, secret } = await local();
+    if (!secret) return { ok: false, status: 0, body: { error: 'no_credential' } as any };
+    try {
+      const response = await fetcher(url + route, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${secret}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined, cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(8000) });
+      return { ok: response.ok, status: response.status, body: await response.json().catch(() => null) as any };
+    } catch { return { ok: false, status: 0, body: { error: 'unreachable' } as any }; }
+  }
+  const page = async (tab: number, action: 'inspect' | 'write' | 'press' | 'clear', expected: string | null, message = '') =>
+    (await browser.scripting.executeScript({ target: { tabId: tab }, func: studioPage, args: [action, expected, message] }))[0]?.result as any;
+  const report = async (id: string, outcome: 'submitted' | 'failed', detail?: string) => {
+    await browser.storage.session.remove('studioInflight');
+    await watcher('/studio/report', { id, outcome, detail });
+  };
+  const until = async (test: () => Promise<boolean>, ms: number) => { for (let waited = 0; ; waited += 250) { if (await test()) return true; if (waited >= ms) return false; await pause(250); } };
+
+  async function submit(offer: Offer, tab: number): Promise<string> {
+    const claim = await watcher('/studio/claim', { id: offer.id });
+    if (!claim.ok || typeof claim.body?.message !== 'string' || claim.body.sha256 !== offer.sha256 || await sha256(claim.body.message) !== offer.sha256) return 'claim_refused';
+    const message: string = claim.body.message;
+    const inflight: Inflight = { id: offer.id, tab, prompt: offer.prompt, sha256: offer.sha256, phase: 'claimed', at: Date.now() };
+    await browser.storage.session.set({ studioInflight: inflight });
+    let wrote = false;
+    const fail = async (detail: string) => {
+      // Take back only what Crossfeed wrote and nobody changed; then the watcher pauses.
+      if (wrote) await page(tab, 'clear', offer.prompt, message).catch(() => null);
+      await report(offer.id, 'failed', detail);
+      return 'failed';
+    };
+    try {
+      if (!(await allowed(offer.prompt))) return fail('the chat was revoked while Crossfeed took the message');
+      // Checked before anything is written, so a refusal leaves the page exactly as it was.
+      const verified = await watcher('/studio/verify', { id: offer.id });
+      if (!verified.ok) return fail('the watcher did not clear the message for writing');
+      if (!(await allowed(offer.prompt))) return fail('the chat was revoked while Crossfeed took the message');
+      const written = await page(tab, 'write', offer.prompt, message);
+      if (!written?.ok) {
+        // Something left in the composer after a failed write may be partly ours: it is cleared only if it is exactly the message.
+        const after: Page | null = await page(tab, 'inspect', null, message).catch(() => null);
+        wrote = !!after && !after.empty;
+        return fail(wrote ? 'the composer did not take the message exactly; check the chat' : 'the page changed before Crossfeed wrote the message, or the composer could not be focused');
+      }
+      wrote = true;
+      if (!(await until(async () => { const seen: Page = await page(tab, 'inspect', null, message); return seen.run === 'ready' && seen.same && !seen.busy; }, 5000))) return fail('the Run button is not available');
+      // The one-shot permit, once Run is ready: the allowlist on both sides of the watcher, which reads Drive again.
+      if (!(await allowed(offer.prompt))) return fail('the chat is no longer allowed');
+      await browser.storage.session.set({ studioInflight: { ...inflight, phase: 'permitted' } });
+      const permit = await watcher('/studio/authorize', { id: offer.id });
+      if (!permit.ok) return fail('no permit to press Run');
+      if (!(await allowed(offer.prompt))) return fail('the chat is no longer allowed');
+      const pressed = await page(tab, 'press', offer.prompt, message);
+      if (!pressed?.ok) return fail('the page changed right before Run');
+      wrote = false;
+      const started = await until(async () => { const seen: Page = await page(tab, 'inspect', null, message); return seen.busy || seen.empty; }, 15000);
+      await report(offer.id, started ? 'submitted' : 'failed', started ? undefined : 'Run was pressed but nothing started; check the chat');
+      return started ? 'submitted' : 'failed';
+    } catch {
+      // A tab that closed or reloaded mid-flight: the outcome is unknown, so it is reported, never retried.
+      await report(offer.id, 'failed', 'the AI Studio tab closed or reloaded while it held the message');
+      return 'failed';
+    }
+  }
+
+  let running = false;
+  /** One pass: at most one message, from one tab. Returns a short state word, for status and tests. */
+  async function tick(): Promise<string> {
+    if (running) return 'running';
+    running = true;
+    try {
+      // A message still held when a pass starts was left by an extension that stopped mid-flight.
+      const { studioInflight } = await browser.storage.session.get(['studioInflight']) as { studioInflight?: Inflight };
+      if (studioInflight) { await report(studioInflight.id, 'failed', 'the extension restarted while it held a message'); return 'failed'; }
+      const next = await watcher('/studio/next');
+      if (!next.ok) return next.status === 401 ? 'unauthorized' : 'unreachable';
+      const offer: Offer | null = next.body?.continuation ?? null;
+      if (!offer || typeof offer.id !== 'string' || typeof offer.prompt !== 'string' || typeof offer.sha256 !== 'string') return 'idle';
+      if (!(await allowed(offer.prompt))) return 'not_allowed';
+      const tabs = (await browser.tabs.query({ url: 'https://aistudio.google.com/*' })).filter(tab => tab.id !== undefined && promptOf(tab.url) === offer.prompt);
+      // Two tabs of one chat: one may hold your typing, so neither is used.
+      if (tabs.length !== 1) return tabs.length ? 'several_tabs' : 'no_tab';
+      const tab = tabs[0].id!;
+      const seen: Page = await page(tab, 'inspect', null).catch(() => null);
+      if (!seen || seen.prompt !== offer.prompt) return 'no_tab';
+      if (seen.busy) return 'busy';
+      if (seen.composer !== 'one') return 'no_composer';
+      if (!seen.empty || seen.attachments) return 'draft_present';
+      return await submit(offer, tab);
+    } finally { running = false; }
+  }
+
+  /** Keeps passing while the watcher answers; stops when it is unreachable (the alarm starts it again). */
+  let looping = false;
+  async function loop(): Promise<void> {
+    if (looping) return;
+    looping = true;
+    try { for (;;) { const state = await tick(); if (state === 'unreachable' || state === 'unauthorized') return; await pause(3000); } }
+    finally { looping = false; }
+  }
+
+  /** The popup's requests: allow or stop a chat (at once, never waiting on a pass), the status, the optional token. */
+  async function control(message: { op?: string; prompt?: string; token?: string }) {
+    const { allowed: list } = await local();
+    const prompt = typeof message.prompt === 'string' && /^[A-Za-z0-9_-]{10,128}$/.test(message.prompt) ? message.prompt : null;
+    if (message.op === 'allow' && prompt) { await browser.storage.local.set({ studioAllowed: [...new Set([...list, prompt])].slice(-50) }); void loop(); return { allowed: true }; }
+    if (message.op === 'stop' && prompt) { await browser.storage.local.set({ studioAllowed: list.filter(id => id !== prompt) }); return { allowed: false }; }
+    if (message.op === 'allowed' && prompt) return { allowed: list.includes(prompt) };
+    if (message.op === 'token' && typeof message.token === 'string' && message.token.length <= 128) { await browser.storage.local.set({ studioToken: message.token.trim() }); void loop(); return { ok: true }; }
+    if (message.op === 'status') { const next = await watcher('/studio/next'); return { ok: next.ok, status: next.status, body: next.body }; }
+    return { error: 'unknown' };
+  }
+  return { tick, loop, control };
+}

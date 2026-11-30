@@ -52,3 +52,25 @@ test('options exposes only API URL, pairing code and status and requests pairing
   api.value = 'http://127.0.0.1:4321'; await submit(event); assert.deepEqual(messages[1], {type:'pairing',apiURL:api.value});
   fail = true; await submit(event); assert.equal(status.textContent, 'Settings could not be saved.');
 });
+
+test('only the toolbar popup reaches the AI Studio side, and pages cannot', async t => {
+  const old = {chrome:globals.chrome,fetch:globals.fetch}; t.after(() => Object.assign(globalThis, old));
+  const listeners: Record<string, any> = {}, local: Record<string, any> = {};
+  globals.fetch = async () => { throw Error('offline'); };
+  const area = (store: Record<string, any>) => ({ setAccessLevel: async () => {}, get: async (keys: string[]) => Object.fromEntries(keys.filter(key => key in store).map(key => [key, store[key]])), set: async (values: any) => { Object.assign(store, values); }, remove: async (key: string) => { delete store[key]; } });
+  const id = 'b'.repeat(32), url = (path: string) => `chrome-extension://${id}/${path}`;
+  globals.chrome = {
+    storage: { local: area(local), session: area({}) },
+    alarms: { create: async () => {}, onAlarm: { addListener: (f: any) => { listeners.alarm = f; } } },
+    runtime: { id, getURL: url, onMessage: { addListener: (f: any) => { listeners.message = f; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
+    tabs: { query: async () => [] }, scripting: { executeScript: async () => assert.fail('no page access') },
+  };
+  await import('../extension/background.ts' + '?studio');
+  await settle();
+  const prompt = 'promptABCDEFGHIJ';
+  const allowed = await new Promise(resolve => assert.equal(listeners.message({ type: 'studio', op: 'allow', prompt }, { id, url: url('popup.html') }, resolve), true));
+  assert.deepEqual(allowed, { allowed: true }); assert.deepEqual(local.studioAllowed, [prompt]);
+  for (const sender of [{ id, url: `https://aistudio.google.com/prompts/${prompt}` }, { id: 'other', url: url('popup.html') }, { id, url: url('options.html') }])
+    assert.equal(listeners.message({ type: 'studio', op: 'stop', prompt }, sender, () => assert.fail('answered a stranger')), undefined);
+  assert.deepEqual(local.studioAllowed, [prompt]);
+});

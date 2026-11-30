@@ -281,7 +281,7 @@ File tools reject symlinks, hardlinks, traversal, git internals, dotenv files an
 
 A Gemini chat in [Google AI Studio](https://aistudio.google.com/) can read a local repository a little at a time, without uploading it. AI Studio has no custom connectors, so the exchange runs through the conversation file that AI Studio saves to your Google Drive: Gemini ends its answer with a `crossfeed-request` block, Crossfeed runs those operations on your computer and writes the real results into the conversation's composer, and you reopen the chat and press Run.
 
-Gemini can list, read windows of, search, and see `git status`/`diff` of one repository; files git ignores stay out of sight. It cannot edit or run anything. You can press Run yourself after each step, or let `studio watch` and the Crossfeed Studio extension continue the chat for you (below).
+Gemini can list, read windows of, search, and see `git status`/`diff` of one repository; files git ignores stay out of sight. It cannot edit or run anything. You can press Run yourself after each step, or let `studio watch` and the Crossfeed Chat extension continue the chat for you (below).
 
 1. Print the instructions for a new task and paste them into a new AI Studio chat (as the system instruction, or at the top of your first message), followed by your question:
 
@@ -305,30 +305,30 @@ Gemini can list, read windows of, search, and see `git status`/`diff` of one rep
 
 ### Let Crossfeed continue the chat
 
-`studio watch` keeps one conversation going until Gemini answers with `crossfeed-final`. It reads the conversation from Drive every few seconds (it never writes it), runs each finished request once, and offers the results to the **Crossfeed Studio** extension. The extension types them into the chat's empty composer, gets a one-time permit, presses Run once and reports back. It works in Chrome, Brave and other Chromium browsers on macOS and Linux.
+`studio watch` keeps one conversation going until Gemini answers with `crossfeed-final`. It reads the conversation from Drive every few seconds (it never writes it), runs each finished request once, and offers the results to the **Crossfeed Chat extension** (the same `extension/` that wakes ChatGPT chats). The extension types them into the chat's empty composer, gets a one-time permit, presses Run once and reports back. It works in Chrome, Brave and other Chromium browsers on macOS and Linux. Like its ChatGPT side, it acts from its background with short checks in the tab: it adds no content script, and no web page can send it messages.
 
-1. Load `extension-studio/` as an unpacked extension (Developer mode in `chrome://extensions` or `brave://extensions`). It needs no build. It is separate from the ChatGPT wake extension.
-2. Start the watcher, then paste its token into the extension's options:
+1. Run `npm ci && npm run build`, then load `extension/` unpacked (Developer mode in `chrome://extensions` or `brave://extensions`). If you already use it for ChatGPT, click **Reload** on its card instead.
+2. Start the watcher:
 
    ```sh
    node src/cli.ts studio watch --root /path/to/repo --drive <file-id> --out answer.md
-   node src/cli.ts studio token        # in another terminal; paste into the extension's options
    ```
 
-3. Open the chat in AI Studio, click the Crossfeed Studio icon and choose **Let Crossfeed continue this chat**. Only chats you allow there are ever touched.
+   An extension already paired with the local Crossfeed Chat server (the ChatGPT setup) is recognised without a token, as long as the watcher uses the same state folder. Otherwise paste the output of `node src/cli.ts studio token` under **Watcher token** in the extension's toolbar popup.
+3. Open the chat in AI Studio, click the Crossfeed Chat toolbar icon and choose **Allow Crossfeed to continue this chat**. Only chats you allow there are ever touched, and **Stop** takes effect at once.
 
-The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), answers only requests that carry the token, and checks the Host header.
+The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), answers only the extension (its token, or its pairing with the local server sent from its own extension origin), refuses requests from web pages, and checks the Host header.
 
 How it avoids doing the wrong thing:
 
 - **Your typing comes first.** The extension writes only into an empty composer with no attached files, and leaves a chat alone while Gemini is generating. If you start typing after it took a message, it leaves your text and stops.
-- **Once per message.** Only one tab can hold a message, and only that tab gets the permit to press Run. A message that was handed out, seen arriving in the chat, or staged by a manual `studio step` is never offered again, even after a restart or after you rewind or edit the chat. Results computed before this watcher started are not offered at all: it stops and asks you to check.
+- **Once per message.** The extension acts on a chat only when exactly one tab shows it, and handles one message at a time. A message that was handed out, seen arriving in the chat, or staged by a manual `studio step` is never offered again, even after a restart or after you rewind or edit the chat. Results computed before this watcher started are not offered at all: it stops and asks you to check.
 - **Checked at the last moment.** Before writing, and again once Run is ready, the extension checks that you still allow the chat (revoking takes effect at once) and the watcher re-reads Drive to confirm the conversation is still the one the message answers, attachments included. Then the page itself is checked once more: same chat, one composer holding exactly the message, one Run button, nothing generating. A message sent from another tab in the last seconds before Run, and not yet saved by AI Studio, cannot be seen.
-- **Stops instead of guessing** (exit status 2; 3 at the turn limit). That covers a message that was taken but never reported, a page that reloaded or a tab that closed mid-flight, a Run that did not start, a conversation that moved on or was edited while a message was out, and a submitted message that never reached Drive. Before stopping, the extension clears anything it typed and did not submit. Check the chat, then start the watcher again.
+- **Stops instead of guessing** (exit status 2; 3 at the turn limit). That covers a message that was taken but never reported, a tab that closed or reloaded, or an extension that restarted, mid-flight, a Run that did not start, a conversation that moved on or was edited while a message was out, and a submitted message that never reached Drive. Before stopping, the extension clears anything it typed and did not submit. Check the chat, then start the watcher again.
 
 The watcher reads Drive only after AI Studio has been quiet for 15 seconds, because AI Studio saves in bursts after an answer.
 
-To check the extension in your own browser build without a Google account, `scripts/studio-browser-check.mjs` loads it into Chromium against a stand-in AI Studio page and the real watcher. It needs `playwright-core` somewhere on disk (`PLAYWRIGHT_CORE_DIR`) and optionally a browser binary (`CHROMIUM`); it passes when Run is pressed exactly once and the watcher ends on the final answer. With `E2E_DRAFT="some text"`, it passes when your text stays untouched and nothing is pressed.
+To check the extension in your own browser build without a Google account, `scripts/studio-browser-check.mjs` loads the built extension into Chromium against a stand-in AI Studio page and the real watcher (its ChatGPT side is pointed at a closed port, so it never pairs with your server). It needs `playwright-core` somewhere on disk (`PLAYWRIGHT_CORE_DIR`) and optionally a browser binary (`CHROMIUM`); it passes when Run is pressed exactly once and the watcher ends on the final answer. With `E2E_DRAFT="some text"`, it passes when your text stays untouched and nothing is pressed.
 
 AI Studio saves a chat to Drive only after you allow it once ("Save your conversations in Google Drive"); it saves a finished answer about half a minute after it ends.
 
@@ -343,7 +343,7 @@ gws auth login -s drive                      # the Google account you use in AI 
 node src/cli.ts studio instructions --root /path/to/repo
 ```
 
-Paste the instructions into a new AI Studio chat with your question and press Run. Then load `extension-studio/` with **Load unpacked** on `chrome://extensions` or `brave://extensions` (Developer mode on), start `studio watch` as above, paste `node src/cli.ts studio token` into the extension's options, and allow the chat from the extension's icon. Recent Google Chrome builds ignore the `--load-extension` command-line flag; **Load unpacked** still works.
+Paste the instructions into a new AI Studio chat with your question and press Run. Then run `npm run build` and load `extension/` with **Load unpacked** on `chrome://extensions` or `brave://extensions` (Developer mode on), start `studio watch` as above, paste `node src/cli.ts studio token` under **Watcher token** in the extension's toolbar popup (not needed if the extension is paired with a local Crossfeed Chat server), and allow the chat from the toolbar icon. Recent Google Chrome builds ignore the `--load-extension` command-line flag; **Load unpacked** still works.
 
 ### Accounts
 

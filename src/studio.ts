@@ -340,7 +340,8 @@ export function writeLocal(file: string, before: string, next: string, backups: 
   const current = fs.readFileSync(file, 'utf8');
   check(current === before, 'The conversation file changed while Crossfeed worked; nothing was written. Run the step again', 409, 'studio_conflict');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  fs.writeFileSync(path.join(backups, `${stamp}-${path.basename(file)}`), before, { mode: 0o600, flag: 'wx' });
+  // A random suffix keeps two backups made within one millisecond apart; 'wx' still never overwrites one.
+  fs.writeFileSync(path.join(backups, `${stamp}-${randomBytes(3).toString('hex')}-${path.basename(file)}`), before, { mode: 0o600, flag: 'wx' });
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.crossfeed-${process.pid}.tmp`);
   try {
     fs.writeFileSync(temporary, next, { mode: fs.statSync(file).mode & 0o777, flag: 'wx' });

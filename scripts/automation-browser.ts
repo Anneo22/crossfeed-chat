@@ -18,7 +18,7 @@ const MAX_FILE = 1024 * 1024;
 const MAX_TOTAL = 4 * 1024 * 1024;
 const ASSETS = ['manifest.json', 'background.js', 'pairing.js', 'wake-window.js',
   'prefill-model.js', 'wake-window.html', 'core.js', 'page.js', 'options.js',
-  'options.html', 'icons/icon-16.png', 'icons/icon-32.png', 'icons/icon-48.png',
+  'options.html', 'studio.js', 'popup.js', 'popup.html', 'icons/icon-16.png', 'icons/icon-32.png', 'icons/icon-48.png',
   'icons/icon-128.png', 'icons/favicon.svg'] as const;
 const LOCKS = ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'profile.lock', '.parentlock', 'lock'];
 const SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '../extension');

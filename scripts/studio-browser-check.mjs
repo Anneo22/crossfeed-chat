@@ -1,5 +1,5 @@
-// Browser check for the AI Studio bridge: the real Crossfeed Studio extension in a real Chromium,
-// a stand-in AI Studio page served at the real address, the real `studio watch` CLI and a fake gws.
+// Browser check for the AI Studio bridge: the real Crossfeed Chat extension (built with `npm run build`) in a
+// real Chromium, a stand-in AI Studio page served at the real address, the real `studio watch` CLI and a fake gws.
 // It needs playwright-core somewhere on disk; nothing is installed into this repository.
 //   PLAYWRIGHT_CORE_DIR=/path/containing/node_modules/ CHROMIUM=/path/to/chromium node scripts/studio-browser-check.mjs
 // Passes when the extension presses Run exactly once and the watcher ends on the final answer.
@@ -41,6 +41,7 @@ const html = () => {
   return `<!doctype html><title>Stand-in AI Studio</title><textarea aria-label="Enter a prompt"></textarea><button aria-label="Run">Run keyboard_return</button><button>Run settings</button>
 <script>
 const area = document.querySelector('textarea'); area.value = ${JSON.stringify(process.env.E2E_DRAFT || pending)};
+area.addEventListener('input', () => { window.typed = (window.typed || 0) + 1; });
 const run = document.querySelector('button[aria-label="Run"]');
 run.addEventListener('click', async () => {
   const text = area.value; area.value = ''; run.removeAttribute('aria-label'); run.textContent = 'progress_activity Stop';
@@ -50,7 +51,12 @@ run.addEventListener('click', async () => {
 </script>`;
 };
 
-const extension = path.join(repo, 'extension-studio');
+// A copy of the extension whose ChatGPT side points at a closed port, so this check never pairs with a real local server.
+if (!fs.existsSync(path.join(repo, 'extension', 'background.js'))) { console.error('Run npm run build first'); process.exit(1); }
+const extension = path.join(work, 'extension');
+fs.cpSync(path.join(repo, 'extension'), extension, { recursive: true });
+const pairing = path.join(extension, 'pairing.js');
+fs.writeFileSync(pairing, fs.readFileSync(pairing, 'utf8').replace("'http://127.0.0.1:4319'", "'http://127.0.0.1:9'"));
 const profile = fs.mkdtempSync(path.join(work, 'profile-'));
 let browser;
 try { browser = await chromium.launchPersistentContext(profile, { ...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {}), channel: 'chromium', headless: true, args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] }); } catch (error) { watcher.kill('SIGTERM'); throw error; }
@@ -69,18 +75,25 @@ try {
   });
   let [worker] = browser.serviceWorkers();
   worker ??= await browser.waitForEvent('serviceworker');
-  await worker.evaluate(([url, token, id]) => chrome.storage.local.set({ url, token, registered: [id] }), [`http://127.0.0.1:${PORT}`, token, ID]);
+  await worker.evaluate(([url, token]) => chrome.storage.local.set({ studioURL: url, studioToken: token }), [`http://127.0.0.1:${PORT}`, token]);
   const page = await browser.newPage();
   await page.goto(`https://aistudio.google.com/u/6/prompts/${ID}`);
+  // Allow the chat the way the toolbar popup does.
+  const popup = await browser.newPage();
+  await popup.goto(`chrome-extension://${new URL(worker.url()).host}/popup.html`);
+  await popup.evaluate(id => chrome.runtime.sendMessage({ type: 'studio', op: 'allow', prompt: id }), ID);
+  await popup.close();
+  await page.bringToFront();
   const deadline = Date.now() + (process.env.E2E_DRAFT ? 20000 : 60000);
   const states = [];
   while (Date.now() < deadline && watcher.exitCode === null) {
     await new Promise(resolve => setTimeout(resolve, 1000));
-    const seen = await worker.evaluate(async () => { const tabs = await chrome.tabs.query({}); const out = []; for (const tab of tabs) { try { out.push((await chrome.tabs.sendMessage(tab.id, { type: 'whoami' })).state); } catch {} } return out.join(','); }).catch(error => 'eval:' + error.message.slice(0, 60));
+    const seen = await page.evaluate(() => `${document.querySelector('button[aria-label="Run"]') ? 'idle' : 'generating'}:${document.querySelector('textarea').value ? 'text' : 'empty'}`).catch(() => 'reloading');
     if (states.at(-1) !== seen) states.push(seen);
   }
   const composer = await page.evaluate(() => document.querySelector('textarea').value).catch(() => null);
-  result = { watcherExit: watcher.exitCode, runs, states, composer, final: fs.existsSync(path.join(work, 'final.md')) ? fs.readFileSync(path.join(work, 'final.md'), 'utf8').trim() : null,
+  const typed = await page.evaluate(() => window.typed || 0).catch(() => null);
+  result = { watcherExit: watcher.exitCode, runs, typed, states, composer, final: fs.existsSync(path.join(work, 'final.md')) ? fs.readFileSync(path.join(work, 'final.md'), 'utf8').trim() : null,
     events: log.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line).event; } catch { return line.slice(0, 80); } }) };
 } finally {
   await browser.close();

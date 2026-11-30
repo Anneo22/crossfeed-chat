@@ -30,6 +30,8 @@ If the server cannot authenticate/start, the browser is **never** launched. Serv
 
 A ChildProcess `error` event while its PID exists is **not proof of termination**, including when a kill request fails. The manager requests bounded, escalating **owned-child-only** shutdown; the manager lease, live Xauthority and signal/watchdog handlers are preserved until each spawned child emits `exit`/`close`. A definitively failed spawn with no PID may be treated as stopped. If a startup failure cannot terminate its own child within the bounded 3-second shutdown attempt, it rejects **without deleting** the lease/auth; the pending watchdog remains for that owned PID, and recovery still requires positive stopped-owner proof. Physical `setup` follows the same lease-retention rule on process errors.
 
+Any extension update, including the one that added the AI Studio files (`studio.js`, `popup.js`, `popup.html`), makes an existing managed copy stop with "Managed extension differs from source" (or "unexpected assets"): review the new `extension/` and recreate the managed root, as for every update.
+
 ## Optional desktop-session systemd **user** unit (opt-in template)
 
 The repository includes `contrib/systemd/crossfeed-automation-browser.service` as a **manual opt-in** template. It isolates the supervisor in its own user-service cgroup, so closing the launching shell, terminal or Pi does not itself terminate the controller. It does **not** install, enable, start, select a receiver, prepare or sign in to a profile. The existing `prepare`, `setup`, `run` and `recover` manual workflows remain available, and importing the helper never autostarts a browser.
