@@ -214,6 +214,13 @@ test('review regressions: terminal top-level blocks only, real drafts, owner-iss
   assert.equal(decide(parsePrompt(conversation([user, { text: '```crossfeed-request\n' + body + '\n```\nThen I will continue.', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
   assert.equal(decide(parsePrompt(conversation([user, { text: 'Example:\n````markdown\n```crossfeed-request\n' + body + '\n```\n````', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
   assert.equal(decide(parsePrompt(conversation([user, { text: 'Example:\n```\nopen\n```crossfeed-request\n' + body + '\n```', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
+  // Live, 30 Nov: a final answer quoting code inside the final block. Paired inner fences are part of the answer; a request block stays strict.
+  const quoted = 'By default **4329**, set here:\n\n```ts\nconst port = 4329;\n```\n\nAlso in the help.';
+  const live = decide(parsePrompt(conversation([user, { text: '```crossfeed-final\n' + quoted + '\n```', role: 'model', finishReason: 'STOP' }])));
+  assert.equal(live.state, 'final'); assert.equal((live as { text: string }).text, quoted);
+  assert.equal((decide(parsePrompt(conversation([user, { text: '````crossfeed-final\n' + quoted + '\n````', role: 'model', finishReason: 'STOP' }]))) as { text: string }).text, quoted);
+  assert.equal(decide(parsePrompt(conversation([user, { text: '```crossfeed-final\nunpaired\n```ts\nx\n```', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
+  assert.equal(decide(parsePrompt(conversation([user, { text: '```crossfeed-request\n```json\n' + body + '\n```\n```', role: 'model', finishReason: 'STOP' }]))).state, 'no_request');
   assert.equal(parsePrompt(conversation([], ' ')).pendingEmpty, false);
   const attachment = JSON.parse(conversation([])); attachment.chunkedPrompt.pendingInputs = [{ role: 'user', driveImage: { id: 'x' } }];
   assert.equal(parsePrompt(JSON.stringify(attachment)).pendingEmpty, false);

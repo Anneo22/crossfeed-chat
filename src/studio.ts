@@ -68,7 +68,11 @@ function terminalBlock(text: string) {
   const match = /(?:^|\n)[ \t]*(`{3,})[ \t]*(crossfeed-request|crossfeed-final)[ \t]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$/.exec(trimmed);
   if (!match) return undefined;
   const before = trimmed.slice(0, match.index), opener = match[1];
-  if (match[3].split('\n').some(line => new RegExp(`^[ \\t]*${opener}(?!\`)`).test(line))) return undefined;
+  const inner = match[3].split('\n').filter(line => new RegExp(`^[ \\t]*${opener}(?!\`)`).test(line));
+  // A final answer may hold code blocks of its own (live, 30 Nov 2026: Gemini quoted the source line inside crossfeed-final),
+  // if they pair up: each opens (with or without a language) and the next one closes bare. A request block stays strict.
+  const paired = () => inner.every((line, index) => index % 2 === 1 ? line.trim() === opener : true) && inner.length % 2 === 0;
+  if (inner.length && !(match[2] === FINAL_FENCE && paired())) return undefined;
   if ((before.match(/^[ \t]*`{3,}/gm) ?? []).length % 2 === 1) return undefined;
   return { kind: match[2], body: match[3] };
 }
@@ -246,7 +250,7 @@ Rules:
 - After the block, stop and wait. The next user message starting with "${RESULT_HEADER} task=${task}" holds the real results. Never invent results.
 - Credential-shaped files are refused and credential-shaped strings arrive as [redacted credential].
 - Nothing can be edited or executed in this session; describe changes as a plan or a patch in your final answer.
-- When you have the answer, reply with a \`\`\`${FINAL_FENCE} block holding your final answer, and no request block.`;
+- When you have the answer, reply with a \`\`\`${FINAL_FENCE} block holding your final answer, and no request block. If the answer contains code blocks, open and close the final block with four backticks.`;
 }
 
 // ---- Ledger: one record per executed request, so a re-read file never runs a request twice.
