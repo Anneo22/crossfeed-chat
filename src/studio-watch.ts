@@ -36,14 +36,37 @@ const digest = (prompt: StudioPrompt, count = prompt.turns.length) => sha(JSON.s
 interface Answering { request: string; count: number; identity: string; since: number; slow?: boolean }
 const SCHEMA = 2;
 
+function requireToken(token: string) {
+  check(token.length === 43 && Buffer.from(token, 'base64url').toString('base64url') === token,
+    'Malformed Studio extension token: expected 32 bytes in unpadded base64url', 500);
+  return token;
+}
+
 export function extensionToken(directory: string) {
   privateDirectory(directory);
   const file = path.join(directory, 'extension-token');
-  try { fs.writeFileSync(file, randomBytes(32).toString('base64url'), { mode: 0o600, flag: 'wx' }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  const stat = fs.lstatSync(file);
-  check(stat.isFile() && !(stat.mode & 0o077), 'The extension token file must be private', 500);
-  return fs.readFileSync(file, 'utf8').trim();
+  const stat = () => fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat()) {
+    // A fixed, exclusive staging name serializes first use by "token" and "watch".
+    // Never overwrite a token another process just returned to its caller.
+    const temp = file + '.new';
+    let fd: number;
+    try { fd = fs.openSync(temp, 'wx', 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw new Fault(409, 'studio_busy', 'Studio token creation in progress. Retry; if it was interrupted, move extension-token.new aside first.');
+    }
+    let published = false;
+    try {
+      try { fs.writeFileSync(fd, randomBytes(32).toString('base64url')); }
+      finally { fs.closeSync(fd); }
+      if (!stat()) { fs.renameSync(temp, file); published = true; }
+    } finally { if (!published) fs.unlinkSync(temp); }
+  }
+  const saved = stat();
+  check(saved && saved.isFile() && !(saved.mode & 0o077), 'The extension token file must be private', 500);
+  check(saved.size === 43, 'Malformed Studio extension token file: expected 43 base64url characters', 500);
+  return requireToken(fs.readFileSync(file, 'utf8'));
 }
 
 export class StudioWatch {
@@ -241,10 +264,11 @@ export class StudioWatch {
   async close() { await this.bench?.close(); }
 }
 
-/** Token/paired bearer clients remain compatible. The extension itself sends only one-use MACs.
+/** Watcher-token bearer clients remain compatible. The extension itself sends only one-use MACs.
  * Each authenticated reply supplies the next watcher challenge, saving a hello round trip.
  * A different process taking over the port can neither use a call nor forge a reply. */
-export function serveWatch(watch: StudioWatch, token: string, port: number, paired?: (origin: string) => string[]) {
+export function serveWatch(watch: StudioWatch, token: string, port: number) {
+  requireToken(token);
   const challenges = new Set<string>();
   const challenge = () => {
     if (challenges.size >= 4096) challenges.delete(challenges.values().next().value!);
@@ -261,8 +285,7 @@ export function serveWatch(watch: StudioWatch, token: string, port: number, pair
     const signed = /^Studio ([0-9a-f]{64})\.([0-9a-f]{64})$/.exec(header);
     let reply = send;
     try {
-      const keys = [token, ...(origin && paired ? paired(origin) : [])];
-      if (!hello && !signed && !keys.some(key => equal(header, 'Bearer ' + key))) return send(401, { error: 'unauthorized' });
+      if (!hello && !signed && !equal(header, 'Bearer ' + token)) return send(401, { error: 'unauthorized' });
       if (signed && (!challenges.has(signed[1]) || request.method !== 'POST')) return send(401, { error: 'unauthorized' });
       const chunks: Buffer[] = []; let size = 0;
       for await (const chunk of request) { size += chunk.length; check(size <= 4096, 'Request too large', 413); chunks.push(chunk); }
@@ -270,15 +293,14 @@ export function serveWatch(watch: StudioWatch, token: string, port: number, pair
       if (hello) {
         check(isChallenge(input.nonce), 'Invalid watcher challenge');
         const ticket = challenge();
-        return send(200, { ticket, proofs: keys.map(key => mac(key, transcript('hello', p, input.nonce, ticket))) });
+        return send(200, { ticket, proofs: [mac(token, transcript('hello', p, input.nonce, ticket))] });
       }
       if (signed) {
         const ticket = signed[1];
-        const key = keys.find(key => equal(signed[2], mac(key, transcript('call', p, ticket, route, input))));
-        if (!key || !challenges.delete(ticket)) return send(401, { error: 'unauthorized' });
+        if (!equal(signed[2], mac(token, transcript('call', p, ticket, route, input))) || !challenges.delete(ticket)) return send(401, { error: 'unauthorized' });
         reply = (status, body) => {
           const next = challenge();
-          send(status, { body, ticket: next, proof: mac(key, transcript('reply', p, ticket, route, status, next, body)) });
+          send(status, { body, ticket: next, proof: mac(token, transcript('reply', p, ticket, route, status, next, body)) });
         };
       }
       if (route === '/studio/next' && (request.method === 'GET' || request.method === 'POST')) return reply(200, watch.next());

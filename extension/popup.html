@@ -7,6 +7,6 @@
 <p id="watcher"><small>Checking the watcher…</small></p>
 <details><summary><small>Watcher port and token</small></summary>
 <form id="port"><p><label><small>Port of <code>studio watch --port</code></small> <input id="number" inputmode="numeric" pattern="[0-9]{2,5}"></label></p><p><button type="submit">Save port</button></p></form>
-<p><small>Needed only when this extension is not paired with the local Crossfeed Chat server: paste the output of <code>crossfeed-chat studio token</code>.</small></p>
+<p><small>Once per browser profile, paste the output of <code>node src/cli.ts studio token</code>.</small></p>
 <form id="token"><input id="value" type="password" autocomplete="off" spellcheck="false"><p><button type="submit">Save</button></p></form></details>
 <script type="module" src="popup.js"></script></html>

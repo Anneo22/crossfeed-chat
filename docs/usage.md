@@ -316,10 +316,10 @@ Gemini can list, read windows of, search, and see `git status`/`diff` of one rep
    node src/cli.ts studio watch --root /path/to/repo --drive <file-id> --out answer.md
    ```
 
-   An extension already paired with the local Crossfeed Chat server (the ChatGPT setup) is recognised without a token, as long as the watcher uses the same state folder. Otherwise paste the output of `node src/cli.ts studio token` under **Watcher port and token** in the extension's toolbar popup, where a non-default `--port` goes too. Before trusting a named chat, the extension challenges the listener on that port to prove it knows the watcher token or approved pairing fingerprint, then authenticates each call and reply with a one-use challenge; neither credential goes over the wire.
+   Once per browser profile, even if you already paired it for ChatGPT, paste the output of `node src/cli.ts studio token` under **Watcher port and token** in the extension's toolbar popup, where a non-default `--port` goes too. Before trusting a named chat, the extension challenges the listener on that port to prove it knows the watcher token, then authenticates each call and reply with a one-use challenge; the token never goes over the wire.
 3. Open the chat in one AI Studio tab. Starting `studio watch --drive <file-id>` is your consent for that chat: no toolbar click is needed. To stop that chat, choose **Stop** in the toolbar popup or **Cancel** on Chrome’s debugging bar. Stop takes effect before the next action is dispatched and survives watcher and browser restarts; a script already dispatched to Chrome cannot be recalled. Choose **Allow Crossfeed to continue this chat** to undo a stop; otherwise **Allow** is only needed to explicitly enable a chat no watcher currently names.
 
-The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), reveals chat data only to an authenticated client, refuses requests from web page origins, and checks the Host header. Pairing credentials are accepted only from their registered extension origin.
+The watcher prints one JSON line per event and exits 0 with the final answer (also written to `--out`). `--max-turns` (default 40) caps the number of steps, and `--interval` (default 5 seconds) sets how often Drive is read. The watcher listens only on `127.0.0.1` (default port 4329, `--port`), reveals chat data only to an authenticated client, refuses requests from web page origins, and checks the Host header. ChatGPT pairing does not authorize Studio requests.
 
 How it avoids doing the wrong thing:
 
@@ -338,12 +338,12 @@ To check the extension in your own browser build without a Google account, `scri
 pw=$(mktemp -d)
 npm install --prefix "$pw" playwright-core
 export PLAYWRIGHT_CORE_DIR="$pw/package.json" CHROMIUM=/usr/bin/chromium
-node scripts/studio-browser-check.mjs                 # approved extension pairing
-E2E_TOKEN=1 node scripts/studio-browser-check.mjs     # watcher token instead
+node scripts/studio-browser-check.mjs                 # watcher token (E2E_TOKEN=1 is the same)
+E2E_PAIR_ONLY=1 node scripts/studio-browser-check.mjs # paired, no token: no Studio action
 E2E_DRAFT=mine node scripts/studio-browser-check.mjs  # existing draft
 ```
 
-None of the modes clicks **Allow**. The first two pass when Run is pressed exactly once and the watcher exits with the final answer. The draft check passes when the composer still holds `mine` and Run was never pressed.
+None of the modes clicks **Allow**. With the watcher token, Run must be pressed exactly once and the watcher must exit with the final answer. With only ChatGPT pairing, the popup must request a token and the offer must remain unclaimed. The draft check passes when the composer still holds `mine` and Run was never pressed.
 
 AI Studio saves a chat to Drive only after you allow it once ("Save your conversations in Google Drive"); it saves a finished answer about half a minute after it ends.
 
@@ -366,7 +366,7 @@ npm ci && npm run build
 node src/cli.ts studio instructions --root /path/to/repo
 ```
 
-Paste the instructions into a new AI Studio chat with your question and press Run. In the browser profile you use for that chat, open `chrome://extensions` (Chromium or Google Chrome) or `brave://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the built `extension/` directory. Use the extensions page rather than a `--load-extension` flag in Google Chrome. Start `studio watch` in a terminal as above. If the extension is not already paired with a server using the same state folder, paste the output of `node src/cli.ts studio token` under **Watcher port and token** in the toolbar popup. The watcher continues its named chat automatically; **Stop** in the popup or **Cancel** on the debugging bar opts that chat out.
+Paste the instructions into a new AI Studio chat with your question and press Run. In the browser profile you use for that chat, open `chrome://extensions` (Chromium or Google Chrome) or `brave://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the built `extension/` directory. Use the extensions page rather than a `--load-extension` flag in Google Chrome. Start `studio watch` in a terminal as above. Once per browser profile, including profiles paired for ChatGPT, paste the output of `node src/cli.ts studio token` under **Watcher port and token** in the toolbar popup. The watcher continues its named chat automatically; **Stop** in the popup or **Cancel** on the debugging bar opts that chat out.
 
 Keep the browser and watcher running. Studio uses the extension and a loopback connection, not desktop input automation: no X11/Wayland-specific setup, virtual display, ChatGPT server or systemd user service is required.
 

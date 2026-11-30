@@ -8,7 +8,6 @@ import { check, Fault } from './security.ts';
 import { Workbench } from './workbench.ts';
 import { DriveSource, listConversations, gwsRunner, changeKey } from './studio-drive.ts';
 import { StudioWatch, extensionToken, serveWatch } from './studio-watch.ts';
-import { Pairing } from './pairing.ts';
 import type { Runner } from './studio-drive.ts';
 import { StudioLedger, instructions, newTask, parsePrompt, planStep, withPending, writeLocal, DEFAULT_LIMITS } from './studio.ts';
 
@@ -28,7 +27,7 @@ export const studioHelp = `Crossfeed Chat · AI Studio bridge
         and presses Run once. Never writes Drive. --submit-timeout limits the minutes to confirm delivery.
         Hidden-window wake is best effort. Pauses (exit 2) instead of guessing when anything is uncertain.
   studio token
-        Print the token for the Crossfeed Chat extension's popup (not needed when it is paired with the local server).
+        Print the token for the Crossfeed Chat extension's popup (required once per browser profile).
   All Drive commands accept --gws-config DIR to use a separate gws sign-in (the AI Studio account).`;
 
 export interface StudioIO { log: (message: string) => void; runner?: Runner; signal?: AbortSignal; sleep?: (ms: number) => Promise<void> }
@@ -128,10 +127,7 @@ async function watchMain(flags: WatchFlags, directory: string, runner: Runner, i
   const sleep = io.sleep ?? (ms => new Promise<void>(resolve => { const timer = setTimeout(resolve, ms); io.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); }));
   watch = new StudioWatch({ root: repository, drive: new DriveSource(flags.drive, path.join(directory, 'drive'), runner), directory, task: flags.task, maxTurns, submitHardLimitMs: submitMinutes * 60_000,
     log: event => io.log(JSON.stringify(event)) });
-  // A Crossfeed Chat extension paired with the local server in the same state folder needs no token: the SHA-256 of its pairing
-  // secret keys the watcher handshake. Pairings are re-read on each request, so a revoke applies at once.
-  const pairings = path.dirname(directory);
-  server = await serveWatch(watch, extensionToken(directory), port, origin => { try { return new Pairing(pairings).watcherKeys(origin); } catch { return []; } });
+  server = await serveWatch(watch, extensionToken(directory), port);
   if (watch.paused) watch.note({ event: 'paused', reason: watch.paused,
     next: `Check the chat. To start over, move ${watch.file} aside and keep the ledger; nothing is resent automatically.` });
   else io.log(JSON.stringify({ event: 'watching', drive: flags.drive, port, next: 'Open the chat in one AI Studio tab. The extension continues it unless you choose Stop.' }));

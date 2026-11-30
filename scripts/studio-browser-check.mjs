@@ -2,7 +2,8 @@
 // real Chromium, a stand-in AI Studio page served at the real address, the real `studio watch` CLI and a fake gws.
 // It needs playwright-core somewhere on disk; nothing is installed into this repository.
 //   PLAYWRIGHT_CORE_DIR=/path/containing/node_modules/ CHROMIUM=/path/to/chromium node scripts/studio-browser-check.mjs
-// Without touching the popup or allowlist, passes when Run is pressed exactly once and the watcher ends on the final answer.
+// Default (including E2E_TOKEN=1): save the token in the popup; Run must be pressed exactly once, with a final answer.
+// E2E_PAIR_ONLY=1: an approved ChatGPT pairing without a Studio token must leave the offer untouched.
 // With E2E_FOCUS_DRAFT="some text", focus restores a saved draft; the watcher must pause without typing or pressing Run.
 // With E2E_FOCUS_ROUTE=1, focus navigates to a different chat in the same document.
 // With E2E_DRAFT="some text" in the composer, passes when nothing is pressed and the text stays.
@@ -81,20 +82,28 @@ try {
   });
   let [worker] = browser.serviceWorkers();
   worker ??= await browser.waitForEvent('serviceworker');
-  // Sign in the way a ChatGPT-paired extension does, with no token: approve this extension's pairing in the state folder
-  // the watcher shares with the local server, as `crossfeed-chat extension approve` would. Set E2E_TOKEN=1 to use the token instead.
-  if (process.env.E2E_TOKEN) await worker.evaluate(([url, token]) => chrome.storage.local.set({ studioURL: url, studioToken: token }), [`http://127.0.0.1:${PORT}`, token]);
-  else {
+  const pairOnly = !!process.env.E2E_PAIR_ONLY;
+  await worker.evaluate(url => chrome.storage.local.set({ studioURL: url }), `http://127.0.0.1:${PORT}`);
+  if (pairOnly) {
     let key;
     for (let tries = 0; !key && tries < 50; tries++) { key = await worker.evaluate(async () => (await chrome.storage.local.get(['key'])).key); if (!key) await new Promise(resolve => setTimeout(resolve, 100)); }
     const origin = `chrome-extension://${new URL(worker.url()).host}`;
     const secret_hash = createHash('sha256').update(key).digest('base64url');
     fs.writeFileSync(path.join(state, 'extension-pairings.json'), JSON.stringify({ approved: [{ id: 'e2e'.padEnd(32, 'x'), code: 'ABCD-0123', origin, state: 'approved', created_at: 1, approved_at: 2, secret_hash }] }), { mode: 0o600 });
-    await worker.evaluate(url => chrome.storage.local.set({ studioURL: url }), `http://127.0.0.1:${PORT}`);
   }
   const page = await browser.newPage();
   await page.goto(`https://aistudio.google.com/u/6/prompts/${ID}`);
-  const deadline = Date.now() + (process.env.E2E_DRAFT ? 20000 : 60000);
+  const popup = await browser.newPage();
+  await popup.goto(new URL('popup.html', worker.url()).href);
+  await popup.waitForFunction(() => document.querySelector('#watcher').textContent.includes('studio token'));
+  if (!pairOnly) {
+    await popup.evaluate(value => {
+      document.querySelector('#value').value = value;
+      document.querySelector('#token').requestSubmit();
+    }, token);
+    await popup.waitForFunction(() => document.querySelector('#watcher').textContent.startsWith('Watcher:'));
+  }
+  const deadline = Date.now() + (pairOnly ? 35000 : process.env.E2E_DRAFT ? 20000 : 60000);
   const states = [];
   while (Date.now() < deadline && watcher.exitCode === null) {
     await new Promise(resolve => setTimeout(resolve, 1000));
@@ -103,7 +112,9 @@ try {
   }
   const composer = await page.evaluate(() => document.querySelector('textarea').value).catch(() => null);
   const typed = await page.evaluate(() => window.typed || 0).catch(() => null);
-  result = { path: new URL(page.url()).pathname, watcherExit: watcher.exitCode, runs, typed, states, composer, final: fs.existsSync(path.join(work, 'final.md')) ? fs.readFileSync(path.join(work, 'final.md'), 'utf8').trim() : null,
+  const selectionCollapsed = await page.locator('textarea').evaluate(area => area.selectionStart === area.selectionEnd);
+  const needsToken = (await popup.locator('#watcher').innerText()).includes('studio token');
+  result = { selectionCollapsed, needsToken, path: new URL(page.url()).pathname, watcherExit: watcher.exitCode, runs, typed, states, composer, final: fs.existsSync(path.join(work, 'final.md')) ? fs.readFileSync(path.join(work, 'final.md'), 'utf8').trim() : null,
     events: log.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line).event; } catch { return line.slice(0, 80); } }) };
 } finally {
   await browser.close();

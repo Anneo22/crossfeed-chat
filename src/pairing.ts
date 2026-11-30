@@ -92,10 +92,6 @@ export class Pairing {
     const secret_hash = hash(secret);
     return [...this.approved.values()].find(entry => entry.origin === origin && equal(entry.secret_hash, secret_hash))?.id;
   }
-  /** Watcher MAC keys for this origin: fingerprints already in the approved pairing file, not pairing secrets. */
-  watcherKeys(origin: string) {
-    return [...this.approved.values()].filter(entry => entry.origin === origin).map(entry => entry.secret_hash);
-  }
   authenticate(secret: unknown, origin: unknown) {
     return this.identify(secret, origin) !== undefined;
   }

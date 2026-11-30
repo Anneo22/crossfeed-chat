@@ -40,10 +40,8 @@ async function refresh() {
   if (prompt) render(next.allowed, next.watcherNamed);
   const body = next?.body;
   watcher.textContent = next?.ok ? `Watcher: ${body.state}${body.paused ? ` (${body.paused})` : ''}${prompt && body.prompt && body.prompt !== prompt ? '; it watches another chat' : ''}`
-  : next?.body?.error === 'nothing_allowed' && next.wakeIssue ? 'Last known watcher: awaiting an answer.'
-  : next?.body?.error === 'nothing_allowed' ? 'Allow a chat to connect to the watcher.'
-  : next?.body?.error === 'unverified_watcher' ? 'Watcher proof failed. Check the port, token or pairing and update the watcher.'
-  : next?.status === 401 ? 'The watcher does not recognise this extension: pair it with the local server, or paste the watcher token below.'
+  : next?.body?.error === 'no_credential' ? 'Paste the output of node src/cli.ts studio token under Watcher port and token.'
+  : next?.body?.error === 'unverified_watcher' || next?.status === 401 ? 'Watcher proof failed. Check the port and watcher token.'
   : 'No watcher running. Start crossfeed-chat studio watch for this chat.';
   if (next?.offerIssue) watcher.textContent += ` Offer waiting: ${next.offerIssue.replaceAll('_', ' ')}.`;
   for (const report of next?.pendingReports ?? []) watcher.textContent += ` Pending ${report.outcome} report for watcher port ${report.port ?? '(unknown)'}. The message will not be resent.`;
