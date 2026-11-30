@@ -409,11 +409,14 @@ function page(options: { composer?: string; generating?: boolean; attachment?: b
   const url = `https://aistudio.google.com/u/6/prompts/${options.prompt ?? ID}`;
   return { doc, composer, clicks, state, url, documentId: 'doc-' + Math.random().toString(36).slice(2) };
 }
-async function extension(t: import('node:test').TestContext, options: { hold?: (route: string) => Promise<void> | void } = {}) {
+async function extension(t: import('node:test').TestContext, options: { paired?: boolean; hold?: (route: string) => Promise<void> | void } = {}) {
   const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
   const port = 46000 + Math.floor(Math.random() * 3000);
-  const server = await serveWatch(watch, extensionToken(f.directory), port); t.after(() => new Promise(resolve => server.close(resolve)));
-  const local: Record<string, any> = { studioURL: `http://127.0.0.1:${port}`, studioToken: extensionToken(f.directory), studioAllowed: [ID] };
+  const origin = `chrome-extension://${'a'.repeat(32)}`, key = 'k'.repeat(43);
+  const proof = createHash('sha256').update(key).digest('base64url');
+  const server = await serveWatch(watch, extensionToken(f.directory), port, (candidate, from) => !!options.paired && candidate === proof && from === origin);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const local: Record<string, any> = { studioURL: `http://127.0.0.1:${port}`, ...(options.paired ? { key, studioAllowed: [] } : { studioToken: extensionToken(f.directory), studioAllowed: [ID] }) };
   const session: Record<string, any> = {};
   const area = (store: Record<string, any>) => ({
     get: async (keys: string[]) => Object.fromEntries(keys.filter(key => key in store).map(key => [key, structuredClone(store[key])])),
@@ -436,7 +439,7 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
       sendCommand: async (target: { tabId: number }, method: string, params: Record<string, unknown>) => { if (method === 'Emulation.setFocusEmulationEnabled') assert.deepEqual(params, { enabled: true }); debug.push(`${method} ${target.tabId}`); },
     },
     storage: { local: area(local), session: area(session) },
-    tabs: { onUpdated: updated, query: async () => [...tabs].map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
+    tabs: { onUpdated: updated, query: async ({ url }: { url: string }) => [...tabs].filter(([, view]) => url === 'https://aistudio.google.com/*' && view.url.startsWith('https://aistudio.google.com/')).map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
     scripting: { executeScript: async ({ target, func, args }: any) => {
       const view = tabs.get(target.tabId);
       calls.push(args[0]);
@@ -447,7 +450,7 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
       try { return [{ result: func(...args), documentId: view.documentId }]; } finally { Object.assign(globalThis, saved); }
     } },
   };
-  const fetcher = async (url: string, init: any) => { await options.hold?.(new URL(url).pathname); return fetch(url, init) as any; };
+  const fetcher = async (url: string, init: any) => { await options.hold?.(new URL(url).pathname); return fetch(url, { ...init, headers: { ...init.headers, Origin: origin } }) as any; };
   // The loop's 3-second rest never ends here, so a loop started by `allow` makes one pass and stops.
   const start = () => makeStudio(browser as any, fetcher, ms => ms === 3000 ? new Promise(() => {}) : Promise.resolve());
   const studio = start();
@@ -458,6 +461,69 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
   };
   return { f, watch, local, session, tabs, calls, studio, staged, debug, browser, detached, updated, start };
 }
+
+test('watcher consent: the named chat continues without Allow or a token', async t => {
+  const x = await extension(t, { paired: true });
+  await x.staged(); const view = page(); x.tabs.set(1, view);
+  assert.equal(await x.studio.tick(), 'submitted');
+  assert.deepEqual(view.clicks, ['run']);
+  assert.deepEqual(x.local.studioAllowed, []); // This pass never grants persistent permission.
+  await x.studio.tick(); assert.ok(x.debug.includes('Page.captureScreenshot 1'));
+  const status = await x.studio.control({ op: 'status', prompt: ID }) as any;
+  assert.equal(status.allowed, true); assert.equal(status.watcherNamed, true);
+  assert.equal((await x.studio.control({ op: 'status', prompt: 'another_chat_123' }) as any).allowed, false);
+});
+
+test('watcher consent: Stop survives a restart and takes precedence even over explicit Allow', async t => {
+  const x = await extension(t, { paired: true }); await x.staged(); x.tabs.set(1, page());
+  await x.studio.control({ op: 'stop', prompt: ID });
+  assert.deepEqual(x.local.studioStopped, [ID]);
+  x.local.studioAllowed = [ID]; // Even if both lists contain it, Stop wins.
+  const restarted = x.start();
+  assert.equal(await restarted.tick(), 'not_allowed'); assert.deepEqual(x.calls, []);
+  assert.equal((await restarted.control({ op: 'status', prompt: ID }) as any).allowed, false);
+  await restarted.control({ op: 'allow', prompt: ID });
+  assert.deepEqual(x.local.studioStopped, []); assert.deepEqual(x.local.studioAllowed, [ID]);
+});
+
+test('watcher consent: Stop during a held verify or authorize prevents Run', async t => {
+  for (const route of ['/studio/verify', '/studio/authorize']) {
+    let x!: Awaited<ReturnType<typeof extension>>;
+    let held = false;
+    x = await extension(t, { paired: true, hold: async at => {
+      if (at === route) { held = true; await x.studio.control({ op: 'stop', prompt: ID }); }
+    } });
+    await x.staged(); const view = page(); x.tabs.set(1, view);
+    assert.equal(await x.studio.tick(), 'failed'); assert.ok(held, route);
+    assert.equal(x.calls.includes('write'), route === '/studio/authorize');
+    assert.deepEqual(view.clicks, []); assert.equal(view.composer.value, '');
+    assert.match(x.watch.paused!, /revoked|no longer allowed/);
+  }
+});
+
+test('watcher consent: Cancel on the debugging bar stops the watcher-named chat', async t => {
+  const x = await extension(t, { paired: true }); await x.staged(); x.tabs.set(1, page());
+  assert.equal(await x.studio.tick(), 'submitted'); await x.studio.tick();
+  assert.ok(x.debug.includes('attach 1')); x.debug.length = 0;
+  x.detached.fire({ tabId: 1 }, 'canceled_by_user');
+  await x.studio.tick(); assert.deepEqual(x.local.studioStopped, [ID]); assert.deepEqual(x.debug, []);
+  await x.start().tick(); assert.deepEqual(x.debug, []);
+});
+
+test('watcher consent: polling and the popup stay silent except while an AI Studio tab is open', async t => {
+  const routes: string[] = [];
+  const x = await extension(t, { paired: true, hold: at => { routes.push(at); } });
+  const view = page(); view.url = 'https://example.org/'; x.tabs.set(1, view);
+  const poll = async () => { await x.studio.tick(); await x.studio.control({ op: 'status' }); };
+  await poll(); assert.deepEqual(routes, []);
+  view.url = 'https://aistudio.google.com/'; await poll();
+  assert.deepEqual(routes, ['/studio/next', '/studio/next']);
+  x.tabs.clear(); await poll(); assert.equal(routes.length, 2);
+  // A saved token alone permits a popup status request, as before; it doesn't start silent background polling.
+  x.local.studioToken = extensionToken(x.f.directory);
+  await x.studio.tick(); assert.equal(routes.length, 2);
+  await x.studio.control({ op: 'status' }); assert.equal(routes.length, 3);
+});
 
 test('the extension writes into the one empty composer and presses Run exactly once', async t => {
   const x = await extension(t); const message = await x.staged();
@@ -490,8 +556,8 @@ test('the extension leaves a chat alone: two tabs, a draft, an attachment, gener
   assert.equal(await x.studio.tick(), 'no_tab');
   x.tabs.set(1, page());
   await x.studio.control({ op: 'stop', prompt: ID });
-  // Nothing is allowed any more: the extension does not even ask the watcher.
-  assert.equal(await x.studio.tick(), 'idle');
+  // The watcher can still name the open chat, but it must not be touched.
+  assert.equal(await x.studio.tick(), 'not_allowed');
   assert.equal(x.watch.current!.state, 'ready'); assert.equal(x.watch.paused, null);
 });
 
@@ -572,7 +638,7 @@ test('review of the merge: a paste during the check is never erased, a reload ke
   assert.deepEqual(z.local.studioAllowed, ['other_chat_1234']);
 });
 
-test('review of the merge: nothing is sent before a chat is allowed, the pairing secret never leaves, and the port is settable', async t => {
+test('without a Studio tab or token, explicit Allow enables polling; the pairing secret never leaves, and the port is settable', async t => {
   const seen: { url: string; auth: string }[] = [];
   const area = (store: Record<string, any>) => ({ get: async (keys: string[]) => Object.fromEntries(keys.filter(key => key in store).map(key => [key, store[key]])), set: async (values: any) => { Object.assign(store, values); }, remove: async (key: string) => { delete store[key]; } });
   const local: Record<string, any> = { key: 'k'.repeat(43) };
@@ -677,10 +743,10 @@ test('live: while Gemini answers, the extension keeps the chat tab drawing, and 
   await x.studio.tick(); await x.studio.tick();
   assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.captureScreenshot 1', 'Page.captureScreenshot 1']);
   // Stopping the chat lets the tab go at once.
-  x.local.studioAllowed = [];
+  x.local.studioStopped = [ID];
   await x.studio.tick();
   assert.equal(x.debug.at(-1), 'detach 1');
-  x.local.studioAllowed = [ID]; x.debug.length = 0;
+  x.local.studioStopped = []; x.debug.length = 0;
   await x.studio.tick();
   assert.deepEqual(x.debug, ['attach 1', 'Emulation.setFocusEmulationEnabled 1', 'Page.captureScreenshot 1']);
   // Drive shows the message and the next request: the watcher moves on, and the tab is let go.
@@ -763,7 +829,7 @@ for (const change of ['url', 'allow', 'duplicate'] as const) test('attach rechec
   const x = await pending(t);
   x.browser.debugger.attach = async () => {
     if (change === 'url') x.tabs.get(1)!.url = 'https://example.org/';
-    if (change === 'allow') x.local.studioAllowed = [];
+    if (change === 'allow') x.local.studioStopped = [ID];
     if (change === 'duplicate') x.tabs.set(2, page());
   };
   await x.studio.tick();
@@ -780,7 +846,7 @@ test('unknown debugger contention is reported and never detached or retried in t
 test('a new background releases only the recorded wake lease, even with no chat allowed', async t => {
   const x = await pending(t); await x.studio.tick();
   assert.deepEqual(x.session.studioWake, { tab: 1, prompt: ID });
-  x.local.studioAllowed = []; x.debug.length = 0; x.tabs.set(2, page({ prompt: 'not_our_chat123' }));
+  x.local.studioStopped = [ID]; x.local.studioAllowed = []; x.debug.length = 0; x.tabs.set(2, page({ prompt: 'not_our_chat123' }));
   const restarted = x.start(); await restarted.tick(); await restarted.tick();
   assert.deepEqual(x.debug, ['detach 1']); assert.equal(x.session.studioWake, undefined);
 });

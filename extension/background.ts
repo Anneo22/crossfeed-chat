@@ -7,7 +7,7 @@ import type { PairingMessage, PairingResponse, Sender } from './types.d.ts';
 
 const poll = makePoller(chrome);
 const alarmName = 'crossfeed-fresh-chat-wake';
-// Google AI Studio chats you allow from the toolbar button, continued for `crossfeed-chat studio watch`.
+// The Google AI Studio chat selected by `crossfeed-chat studio watch`, unless stopped.
 const studio = makeStudio(chrome as unknown as StudioBrowser);
 const studioAlarm = 'crossfeed-studio-watch';
 async function setup(): Promise<void> {

@@ -2,7 +2,7 @@
 // real Chromium, a stand-in AI Studio page served at the real address, the real `studio watch` CLI and a fake gws.
 // It needs playwright-core somewhere on disk; nothing is installed into this repository.
 //   PLAYWRIGHT_CORE_DIR=/path/containing/node_modules/ CHROMIUM=/path/to/chromium node scripts/studio-browser-check.mjs
-// Passes when the extension presses Run exactly once and the watcher ends on the final answer.
+// Without touching the popup or allowlist, passes when Run is pressed exactly once and the watcher ends on the final answer.
 // With E2E_DRAFT="some text" in the composer, passes when nothing is pressed and the text stays.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -89,12 +89,6 @@ try {
   }
   const page = await browser.newPage();
   await page.goto(`https://aistudio.google.com/u/6/prompts/${ID}`);
-  // Allow the chat the way the toolbar popup does.
-  const popup = await browser.newPage();
-  await popup.goto(`chrome-extension://${new URL(worker.url()).host}/popup.html`);
-  await popup.evaluate(id => chrome.runtime.sendMessage({ type: 'studio', op: 'allow', prompt: id }), ID);
-  await popup.close();
-  await page.bringToFront();
   const deadline = Date.now() + (process.env.E2E_DRAFT ? 20000 : 60000);
   const states = [];
   while (Date.now() < deadline && watcher.exitCode === null) {
