@@ -331,26 +331,51 @@ How it avoids doing the wrong thing:
 
 The watcher waits for 15 quiet seconds before acting on a saved request, because AI Studio saves in bursts. At the submission deadline it checks Drive once more for delivery.
 
-To check the extension in your own browser build without a Google account, `scripts/studio-browser-check.mjs` loads the built extension into Chromium against a stand-in AI Studio page and the real watcher (its ChatGPT side is pointed at a closed port, so it never pairs with your server). It needs `playwright-core` somewhere on disk (`PLAYWRIGHT_CORE_DIR`) and optionally a browser binary (`CHROMIUM`); it passes when Run is pressed exactly once and the watcher ends on the final answer. With `E2E_DRAFT="some text"`, it passes when your text stays untouched and nothing is pressed.
+To check the extension in your own browser build without a Google account, `scripts/studio-browser-check.mjs` loads the built extension into Chromium against a stand-in AI Studio page and the real watcher (its ChatGPT side is pointed at a closed port, so it never pairs with your server). From the built checkout on Arch, install the test driver outside the repo and point it at the packaged browser:
+
+```sh
+pw=$(mktemp -d)
+npm install --prefix "$pw" playwright-core
+export PLAYWRIGHT_CORE_DIR="$pw/package.json" CHROMIUM=/usr/bin/chromium
+node scripts/studio-browser-check.mjs                 # approved extension pairing
+E2E_TOKEN=1 node scripts/studio-browser-check.mjs     # watcher token instead
+E2E_DRAFT=mine node scripts/studio-browser-check.mjs  # existing draft
+```
+
+The first two modes pass when Run is pressed exactly once and the watcher exits with the final answer. The draft check passes when the composer still holds `mine` and Run was never pressed.
 
 AI Studio saves a chat to Drive only after you allow it once ("Save your conversations in Google Drive"); it saves a finished answer about half a minute after it ends.
 
 ### On Linux
 
-The same steps work with Chromium or Brave on Linux; nothing is macOS-only except the optional ChatGPT service. A start from nothing, with Node 24.18 or newer:
+On Arch Linux, the official repositories have everything you need for the watcher and browser; `googleworkspace-cli` provides `gws`. No AUR helper or global npm install is needed:
 
 ```sh
-git clone https://github.com/Anneo22/crossfeed-chat && cd crossfeed-chat && npm ci
-npm install -g @googleworkspace/cli          # provides gws
-gws auth login -s drive                      # the Google account you use in AI Studio
+sudo pacman -Syu --needed git nodejs npm chromium googleworkspace-cli
+node --version    # 24.18.0 or newer
+gws --version
+```
+
+Run the remaining steps as your normal desktop user. On a first `gws` install, [configure a desktop OAuth client](https://github.com/googleworkspace/cli#manual-oauth-setup-google-cloud-console) for a project with the Google Drive API enabled. Put the client JSON in `~/.config/gws/client_secret.json`, or in your separate `gws` config folder (see **Accounts** below). If you already have an authenticated `gcloud` CLI, `gws auth setup` can walk you through project setup instead.
+
+```sh
+gws auth login -s drive    # choose the AI Studio account and grant the Drive scope
+git clone https://github.com/Anneo22/crossfeed-chat && cd crossfeed-chat
+npm ci && npm run build
 node src/cli.ts studio instructions --root /path/to/repo
 ```
 
-Paste the instructions into a new AI Studio chat with your question and press Run. Then run `npm run build` and load `extension/` with **Load unpacked** on `chrome://extensions` or `brave://extensions` (Developer mode on), start `studio watch` as above, paste `node src/cli.ts studio token` under **Watcher token** in the extension's toolbar popup (not needed if the extension is paired with a local Crossfeed Chat server), and allow the chat from the toolbar icon. Recent Google Chrome builds ignore the `--load-extension` command-line flag; **Load unpacked** still works.
+Paste the instructions into a new AI Studio chat with your question and press Run. In the browser profile you use for that chat, open `chrome://extensions` (Chromium or Google Chrome) or `brave://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the built `extension/` directory. Use the extensions page rather than a `--load-extension` flag in Google Chrome. Start `studio watch` in a terminal as above. If the extension is not already paired with a server using the same state folder, paste the output of `node src/cli.ts studio token` under **Watcher port and token** in the toolbar popup. Then allow the chat from the toolbar icon.
+
+Keep the browser and watcher running. Studio uses the extension and a loopback connection, not desktop input automation: no X11/Wayland-specific setup, virtual display, ChatGPT server or systemd user service is required.
 
 ### Accounts
 
-Drive access goes through the Google Workspace CLI, `gws` (Homebrew `googleworkspace-cli`; not an officially supported Google product), signed in to the same Google account as AI Studio; Crossfeed never handles the OAuth credentials. To keep that account apart from your usual gws sign-in, give it its own folder: `GOOGLE_WORKSPACE_CLI_CONFIG_DIR=~/.config/gws-studio gws auth login -s drive` once, then pass `--gws-config ~/.config/gws-studio` to `studio list`, `step` and `watch`. On Linux, install gws from its releases or npm (`@googleworkspace/cli`). `--file PATH` works on a downloaded conversation file instead. `--dry-run` reports what would run without running or writing anything, and `--print` also prints the staged message.
+Drive access goes through the Google Workspace CLI, `gws` (Homebrew `googleworkspace-cli`; not an officially supported Google product), signed in to the same Google account as AI Studio; Crossfeed never handles the OAuth credentials. To keep that account apart from your usual `gws` sign-in, set `export GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws-studio"` before OAuth client setup and `gws auth login -s drive`. In other shells, pass `--gws-config ~/.config/gws-studio` to `studio list`, `step` and `watch`.
+
+Treat the entire `gws` config folder (normally `~/.config/gws`) as private. Arch's `googleworkspace-cli` 0.22.5 stores the encrypted sign-in in `credentials.enc` and can keep its decryption key alongside it in `.encryption_key`; do not assume the key is held only by a desktop Secret Service. `GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file` explicitly selects file storage. On other Linux distributions, `gws` is also available from its [upstream releases](https://github.com/googleworkspace/cli/releases) or npm (`@googleworkspace/cli`).
+
+For manual steps, `studio step --file PATH` works on a downloaded conversation file instead. `--dry-run` reports what would run without running or writing anything, and `--print` also prints the staged message.
 
 What each step guarantees:
 
