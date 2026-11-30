@@ -15,6 +15,11 @@ export interface StudioBrowser {
   storage: { local: StudioArea; session: StudioArea };
   tabs: { query(filter: { url: string }): Promise<StudioTab[]>; get(id: number): Promise<StudioTab> };
   scripting: { executeScript(options: { target: { tabId: number; documentIds?: string[] }; func: (...args: any[]) => unknown; args: unknown[] }): Promise<{ result?: unknown; documentId?: string }[]> };
+  debugger?: {
+    attach(target: { tabId: number }, version: string): Promise<unknown>;
+    detach(target: { tabId: number }): Promise<unknown>;
+    sendCommand(target: { tabId: number }, method: string, params: Record<string, unknown>): Promise<unknown>;
+  };
 }
 type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; cache: 'no-store'; credentials: 'omit'; redirect: 'error'; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 interface Offer { id: string; prompt: string; sha256: string }
@@ -181,12 +186,13 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
         return 'failed';
       }
       // Nothing is sent anywhere until you allow a chat.
-      if (!(await local()).allowed.length) return 'idle';
+      if (!(await local()).allowed.length) { await keepAwake(undefined); return 'idle'; }
       // A POST, so Chrome always sends this extension's Origin. The address is fixed for everything this pass does.
       const { url, secret } = await local();
       const at: Endpoint = { url, secret };
       const next = await watcher('/studio/next', {}, at);
-      if (!next.ok) return next.status === 401 ? 'unauthorized' : 'unreachable';
+      if (!next.ok) { await keepAwake(undefined); return next.status === 401 ? 'unauthorized' : 'unreachable'; }
+      await keepAwake(next.body);
       const offer: Offer | null = next.body?.continuation ?? null;
       if (!offer || typeof offer.id !== 'string' || typeof offer.prompt !== 'string' || typeof offer.sha256 !== 'string') return 'idle';
       if (!(await allowed(offer.prompt))) return 'not_allowed';
@@ -201,6 +207,37 @@ export function makeStudio(browser: StudioBrowser, fetcher: Fetch = fetch as unk
       if (!seen.empty || seen.attachments) return 'draft_present';
       return await submit(offer, tab, seen.documentId, at);
     } finally { running = false; }
+  }
+
+  /**
+   * While Gemini answers a message this extension sent, Chrome must keep drawing that chat's tab: in a window on another
+   * desktop Space or behind others, Chrome stops drawing it, the answer stalls and AI Studio saves nothing to Drive
+   * (seen live on 30 Nov 2026: both stalled answers finished within seconds of a screenshot of the tab). Each pass asks
+   * Chrome for one small frame of that tab; once the answer is on Drive and the watcher moves on, the tab is let go.
+   */
+  let awake: number | null = null;
+  async function keepAwake(body: { state?: unknown; prompt?: unknown } | undefined) {
+    const tools = browser.debugger;
+    if (!tools) return;
+    let tab: number | null = null;
+    if (body?.state === 'submitted' && typeof body.prompt === 'string' && await allowed(body.prompt)) {
+      const tabs = (await browser.tabs.query({ url: 'https://aistudio.google.com/*' })).filter(item => item.id !== undefined && promptOf(item.url) === body.prompt);
+      if (tabs.length === 1) tab = tabs[0].id!;
+    }
+    if (awake !== null && awake !== tab) { try { await tools.detach({ tabId: awake }); } catch { /* already gone */ } awake = null; }
+    if (tab === null) return;
+    try {
+      if (awake === null) {
+        // After a restart of the background the tab may still be held from before: let it go and take it again.
+        try { await tools.attach({ tabId: tab }, '1.3'); } catch { await tools.detach({ tabId: tab }).catch(() => {}); await tools.attach({ tabId: tab }, '1.3'); }
+        awake = tab;
+        await tools.sendCommand({ tabId: tab }, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+      }
+      await tools.sendCommand({ tabId: tab }, 'Page.captureScreenshot', { format: 'jpeg', quality: 1 });
+    } catch {
+      // Another tool holds the tab, or it closed: nothing else to do; the watcher's own time limit still applies.
+      if (awake !== null) { await tools.detach({ tabId: awake }).catch(() => {}); awake = null; }
+    }
   }
 
   /** Keeps passing while the watcher answers; stops when it is unreachable (the alarm starts it again). */

@@ -422,7 +422,13 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
   });
   const tabs = new Map<number, ReturnType<typeof page>>();
   const calls: string[] = [];
+  const debug: string[] = [];
   const browser = {
+    debugger: {
+      attach: async (target: { tabId: number }) => { debug.push(`attach ${target.tabId}`); },
+      detach: async (target: { tabId: number }) => { debug.push(`detach ${target.tabId}`); },
+      sendCommand: async (target: { tabId: number }, method: string) => { debug.push(`${method} ${target.tabId}`); },
+    },
     storage: { local: area(local), session: area(session) },
     tabs: { query: async () => [...tabs].map(([id, view]) => ({ id, url: view.url })), get: async (id: number) => ({ id, url: tabs.get(id)?.url }) },
     scripting: { executeScript: async ({ target, func, args }: any) => {
@@ -443,7 +449,7 @@ async function extension(t: import('node:test').TestContext, options: { hold?: (
     await watch.tick();
     return watch.current!.message;
   };
-  return { f, watch, local, session, tabs, calls, studio, staged };
+  return { f, watch, local, session, tabs, calls, studio, staged, debug };
 }
 
 test('the extension writes into the one empty composer and presses Run exactly once', async t => {
@@ -651,6 +657,47 @@ test('live: a save that leaves Drive version unchanged is still seen, so the nex
   f.fake.save(userTurn(claimed.message));
   f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list', path: '.' }] }));
   assert.equal(f.fake.state.version, 1);
+  assert.equal(await watch.tick(), 'waiting');
+  assert.equal(watch.next().continuation?.request, 'r2');
+});
+
+test('live: while Gemini answers, the extension keeps the chat tab drawing, and lets it go once the answer is on Drive', async t => {
+  const x = await extension(t); const message = await x.staged();
+  const view = page(); x.tabs.set(1, view);
+  assert.equal(await x.studio.tick(), 'submitted');
+  assert.deepEqual(x.debug, []);
+  // The answer is pending: each pass asks Chrome for one frame of that tab, attaching only once.
+  await x.studio.tick(); await x.studio.tick();
+  assert.deepEqual(x.debug, ['attach 1', 'Page.setWebLifecycleState 1', 'Page.captureScreenshot 1', 'Page.captureScreenshot 1']);
+  // Stopping the chat lets the tab go at once.
+  x.local.studioAllowed = [];
+  await x.studio.tick();
+  assert.equal(x.debug.at(-1), 'detach 1');
+  x.local.studioAllowed = [ID]; x.debug.length = 0;
+  await x.studio.tick();
+  assert.deepEqual(x.debug, ['attach 1', 'Page.setWebLifecycleState 1', 'Page.captureScreenshot 1']);
+  // Drive shows the message and the next request: the watcher moves on, and the tab is let go.
+  x.f.fake.save(userTurn(message));
+  x.f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list', path: '.' }] }));
+  await x.watch.tick();
+  assert.equal(x.watch.next().state, 'ready');
+  await x.studio.tick();
+  assert.equal(x.debug.includes('detach 1'), true);
+});
+
+test('live: a slow answer is noted, not paused, and the watch carries on when Drive shows it', async t => {
+  const f = fixture(t); const watch = f.make(); t.after(() => watch.close());
+  f.fake.say('user', 'Go'); f.fake.say('model', block({ task: TASK, request: 'r1', ops: [{ op: 'read', path: 'README.md' }] }));
+  await watch.tick();
+  const offer = watch.next().continuation!;
+  const claimed = watch.claim(offer.id); watch.verify(offer.id);
+  f.fake.save(data => { data.chunkedPrompt.pendingInputs = [{ text: claimed.message, role: 'user' }]; });
+  watch.authorize(offer.id); watch.report(offer.id, 'submitted', undefined);
+  f.advance(20 * 60_000);
+  assert.equal(await watch.tick(), 'waiting');
+  assert.equal(watch.paused, null); assert.equal(f.events.at(-1).event, 'slow');
+  f.fake.save(userTurn(claimed.message));
+  f.fake.say('model', block({ task: TASK, request: 'r2', ops: [{ op: 'list', path: '.' }] }));
   assert.equal(await watch.tick(), 'waiting');
   assert.equal(watch.next().continuation?.request, 'r2');
 });

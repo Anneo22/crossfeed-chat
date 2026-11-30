@@ -98,7 +98,8 @@ export class StudioWatch {
     const current = this.current;
     const held = current && (current.state === 'claimed' || current.state === 'authorized');
     if (held && now() - current.claimed_at! > this.options.claimTimeoutMs) { this.pause('the extension claimed the message but never reported; check the chat before restarting'); return 'paused'; }
-    if (current?.state === 'submitted' && now() - current.reported_at! > this.options.submitTimeoutMs) { this.pause('the message was submitted but Drive never showed it; check the chat'); return 'paused'; }
+    // Nothing is held once a message is submitted, so a slow answer is only noted, and the watch carries on when Drive shows it.
+    if (current?.state === 'submitted' && now() - current.reported_at! > this.options.submitTimeoutMs) this.note({ event: 'slow', request: current.request, detail: 'submitted, and Drive does not show the answer yet; keep the chat tab open' });
     const meta = drive.meta();
     const key = changeKey(meta);
     if (key === this.lastVersion) return 'waiting';
